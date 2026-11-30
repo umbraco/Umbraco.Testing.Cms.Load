@@ -138,15 +138,23 @@ try {
     try { dotnet nuget add source "https://www.myget.org/F/umbracoprereleases/api/v3/index.json" -n "Umbraco Prereleases" 2>$null | Out-Null } catch { Write-Warning "Adding 'Umbraco Prereleases' nuget source failed (may already exist): $($_.Exception.Message)" }
     try { dotnet nuget add source "https://www.myget.org/F/umbraconightly/api/v3/index.json" -n "Umbraco Nightly" 2>$null | Out-Null } catch { Write-Warning "Adding 'Umbraco Nightly' nuget source failed (may already exist): $($_.Exception.Message)" }
 
-    Write-Host "Installing Umbraco.Templates@$UmbracoVersion..."
+    # The version separator depends on the SDK that runs here (the pinned one):
+    # '@' replaces the deprecated '::', but SDK 8 does not know '@' and exits
+    # 106 with "Umbraco.Templates@<version> is not supported" (build 306831,
+    # Umbraco 13 on SDK 8.0.428). '::' still works on 9 and later, with a
+    # deprecation notice, so it is kept for SDK 8 and older only.
+    $activeSdkMajor = [int]((dotnet --version) -split '\.')[0]
+    $templateSeparator = if ($activeSdkMajor -ge 9) { '@' } else { '::' }
+    $templatePackage = "Umbraco.Templates$templateSeparator$UmbracoVersion"
+
+    Write-Host "Installing $templatePackage..."
     # --force makes this idempotent. Multi-case runs (2+ tiers) execute this
     # script repeatedly on the SAME build agent: the first case installs the
     # template, and the second case's plain install exits 106 ("already
     # installed - use --force"), which throws under
     # $PSNativeCommandUseErrorActionPreference and fails the whole apply.
-    # Same warm-agent hazard as the nuget-source adds above. ('@' replaces the
-    # deprecated '::' separator.)
-    dotnet new install "Umbraco.Templates@$UmbracoVersion" --force
+    # Same warm-agent hazard as the nuget-source adds above.
+    dotnet new install $templatePackage --force
 
     Write-Host "Creating new Umbraco project: $nameToApp..."
     dotnet new umbraco -n $nameToApp
