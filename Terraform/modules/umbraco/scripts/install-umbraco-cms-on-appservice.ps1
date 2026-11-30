@@ -317,6 +317,15 @@ Write-Host "Seeder timeout for preset '$SeederPreset': $($maxAttempts * 10 / 60)
 $attempt = 0
 $seederComplete = $false
 $seederSuccess  = $false
+# A plain IIS 404 on the status URL means the worker is not running the
+# deployed app at all. Build 307367 (13.13.1 on Standard): the files were
+# deployed correctly, but the worker that had been serving the placeholder
+# page since the site was created kept answering as a static site (404.0 on
+# this URL, 403.14 on /) for the whole 30 minutes and the app never started.
+# One restart makes the worker read the deployed web.config.
+$consecutive404  = 0
+$restartAfter404 = 12   # 2 minutes at the 10 s cadence
+$restartedOnce   = $false
 
 Write-Host ""
 Write-Host "Waiting for data seeder to complete..." -ForegroundColor Yellow
@@ -339,6 +348,16 @@ while ($attempt -lt $maxAttempts -and -not $seederComplete) {
             $responseBody = $response.Content | ConvertFrom-Json
         } catch {
             Write-Host "  [$attempt/$maxAttempts] HTTP $seederStatusCode (non-JSON body); retrying..."
+            $consecutive404 = if ($seederStatusCode -eq 404) { $consecutive404 + 1 } else { 0 }
+            if ($consecutive404 -ge $restartAfter404 -and -not $restartedOnce) {
+                $restartedOnce = $true
+                Write-Host "##vso[task.logissue type=warning]$AppServiceName answered 404 on the seeder status URL $consecutive404 times in a row after a successful deploy - the worker is not running the deployed app. Restarting the App Service once."
+                try {
+                    az webapp restart -n $AppServiceName -g $ResourceGroupName | Out-Null
+                } catch {
+                    Write-Warning "az webapp restart failed: $($_.Exception.Message.Split([Environment]::NewLine)[0])"
+                }
+            }
             continue
         }
 
