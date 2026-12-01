@@ -296,6 +296,24 @@ if ($estimatedMinutes -gt $jobBudgetMinutes) {
     Write-Host "##vso[task.logissue type=warning]This build will run about $estimatedMinutes minutes of load tests ($($versions.Count) version(s) x $($tiers.Count) tier(s) x ~$minutesPerCase min), one case after the other."
 }
 
+# Provisioning installs and seeds every case one after the other in ONE job
+# (Terraform Apply, templates/stages/provision.yml), which the hosted agent
+# stops at 360 minutes. Per case: ~8 min of template install, build and
+# deploy, plus seeding - typically the bottom of the README's range for the
+# preset (build 306725: Terraform Apply 07:57-08:47 UTC for four Medium
+# cases, ~12.5 min each, the seeder itself 3-4 min), at most the install
+# script's wait limit for it.
+$seedTypical = @{ Small = 2; Medium = 5; Large = 15; Massive = 30 }[$preset]
+$seedLimit   = @{ Small = 10; Medium = 30; Large = 60; Massive = 120 }[$preset]
+$provisionTypical = $caseCount * (8 + $seedTypical)
+$provisionWorst   = $caseCount * (8 + $seedLimit)
+if ($provisionTypical -gt $jobBudgetMinutes) {
+    Write-PipelineError "Provisioning $caseCount case(s) on the $preset preset would take about $provisionTypical minutes in one job, and a Microsoft-hosted job stops at 360. Select fewer versions or tiers, a smaller seeder preset, or split them over two builds."
+}
+if ($provisionWorst -gt 360) {
+    Write-Host "##vso[task.logissue type=warning]Provisioning $caseCount case(s) on the $preset preset takes about $provisionTypical minutes, but up to $provisionWorst if seeding runs to its limit - past the 360-minute job limit, which would end the build."
+}
+
 # 'Auto' = Terraform's "use the tier's default" sentinel (0 for DTU, '' for SKU).
 $poolDtuOverrideValue = if ($PoolDtuOverride -eq 'Auto') { '0' } else { $PoolDtuOverride }
 $appSkuOverrideValue  = if ($AppSkuOverride  -eq 'Auto') { ''  } else { $AppSkuOverride  }
@@ -306,6 +324,7 @@ foreach ($v in $resolvedVersions) {
     Write-Host "Umbraco $($v.version) (major $($v.major)) -> .NET $($v.dotnet) (SDK $($v.sdk), preview SDKs: $($v.previewSdk))"
 }
 if ($minutesPerCase -gt 0) { Write-Host "Load tests:      $caseCount case(s), about $estimatedMinutes min" }
+Write-Host "Provisioning:    about $provisionTypical min (up to $provisionWorst if seeding runs to its limit)"
 Write-Host "Pool DTU override: $(if ($poolDtuOverrideValue -ne '0') { "$poolDtuOverrideValue DTUs per DB" } else { 'Auto (per-tier defaults)' })"
 Write-Host "App SKU override:  $(if ($appSkuOverrideValue) { $appSkuOverrideValue } else { 'Auto (per-tier defaults)' })"
 

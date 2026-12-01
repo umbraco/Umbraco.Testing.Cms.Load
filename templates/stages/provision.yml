@@ -244,8 +244,10 @@ stages:
         displayName: Terraform Apply
         dependsOn: setup
         # Apply runs the install script per case sequentially (parallelism=1).
-        # Massive preset can take ~120 min per case; budget generously.
-        timeoutInMinutes: 720
+        # A Microsoft-hosted agent stops any job at 360 minutes whatever is set
+        # here, so this is the real cap; resolve-run-config.ps1 refuses a queue
+        # whose install and seeding is estimated to run longer.
+        timeoutInMinutes: 360
         steps:
           - task: TerraformInstaller@1
             displayName: Install Terraform
@@ -357,3 +359,21 @@ stages:
                 $seederJson = ($seederMap | ConvertTo-Json -Compress -Depth 5)
                 Write-Host "Aggregated $($seederMap.Count) seeder result(s)"
                 Write-Host "##vso[task.setvariable variable=seederResults;isOutput=true]$seederJson"
+
+                # Cases the install script could not install or seed. It carries
+                # on with the others (see its header), and the load-test stage
+                # skips these; the job goes orange so nobody reads a partial
+                # build as a full one. Every case failing ends the build here.
+                $failed = @($seederMap.GetEnumerator() | Where-Object { $_.Value.status -in 'InstallFailed', 'Failed', 'TimedOut' })
+                foreach ($f in $failed) {
+                    $why = if ($f.Value.reason) { ": $($f.Value.reason)" } else { '' }
+                    Write-Host "##vso[task.logissue type=error]$($f.Key) was not provisioned ($($f.Value.status)$why). Its load test will be skipped."
+                }
+                $caseCount = @(($raw | ConvertFrom-Json).PSObject.Properties).Count
+                if ($failed.Count -gt 0 -and $failed.Count -ge $caseCount) {
+                    Write-Host "##vso[task.logissue type=error]No case was provisioned; nothing to load-test."
+                    exit 1
+                }
+                if ($failed.Count -gt 0) {
+                    Write-Host "##vso[task.complete result=SucceededWithIssues;]$($failed.Count) of $caseCount case(s) failed to provision"
+                }

@@ -1,5 +1,6 @@
-# Per-tier client-measurement job: read terraform outputs -> start App Service ->
+# Per-tier client-measurement steps: read terraform outputs -> start App Service ->
 # warm up (server warm, so we measure client-cold) -> run Playwright -> publish.
+# Each tier runs these in its own job (azure-pipeline-client.yml).
 parameters:
   - name: testCaseId
     type: string
@@ -37,6 +38,17 @@ steps:
         $testCaseId = '${{ parameters.testCaseId }}'
         $tfOut  = $outputs.$testCaseId
         if (-not $tfOut) { Write-Host "##vso[task.logissue type=error]No terraform output for $testCaseId"; exit 1 }
+        # Provisioning carries on past a case it could not install or seed
+        # (install-umbraco-cms-on-appservice.ps1 records why). Measuring a site
+        # that isn't there, or holds partial content, would publish wrong
+        # numbers. Exits before safeTestCaseId is set, so nothing is published.
+        $seeder = $null
+        try { $seeder = ($env:SEEDER_RESULTS | ConvertFrom-Json).$testCaseId } catch { }
+        if ($seeder -and $seeder.status -in 'InstallFailed', 'Failed', 'TimedOut') {
+            $why = if ($seeder.reason) { ": $($seeder.reason)" } else { '' }
+            Write-Host "##vso[task.logissue type=error]$testCaseId was not installed and seeded during provisioning ($($seeder.status)$why). Skipping its measurements."
+            exit 1
+        }
         Write-Host "##vso[task.setvariable variable=hostName]$($tfOut.hostname)"
         Write-Host "##vso[task.setvariable variable=appServiceName]$($tfOut.app_service_name)"
         Write-Host "##vso[task.setvariable variable=appServiceSku]$($tfOut.app_service_sku)"
@@ -59,6 +71,10 @@ steps:
 
   - task: AzureCLI@2
     displayName: 'Start App Service [${{ parameters.testCaseId }}]'
+    # A transient Resource Manager error here (build 306594: BadGatewayConnection
+    # for 'Microsoft.Web') would otherwise fail the tier. Starting a started app
+    # is a no-op, so a retry is safe.
+    retryCountOnTaskFailure: 3
     inputs:
       azureSubscription: '$(serviceConnection)'
       scriptType: 'pscore'
@@ -77,10 +93,17 @@ steps:
           # the measurements hit (backoffice), keeping the run client-cold/server-warm.
           $base = "https://$(hostName)/umbraco"
           $deadline = (Get-Date).AddMinutes(5)
+          $warm = $false
           do {
-            try { if ((Invoke-WebRequest -Uri $base -UseBasicParsing -TimeoutSec 15).StatusCode -eq 200) { Write-Host "warm"; break } } catch { }
+            try { if ((Invoke-WebRequest -Uri $base -UseBasicParsing -TimeoutSec 15).StatusCode -eq 200) { Write-Host "warm"; $warm = $true; break } } catch { }
             Start-Sleep -Seconds 5
           } while ((Get-Date) -lt $deadline)
+          # Measuring a site that never answered would publish a broken or cold
+          # server as normal client-cold/server-warm numbers.
+          if (-not $warm) {
+            Write-Host "##vso[task.logissue type=error]$base did not answer 200 within 5 minutes; not measuring this tier."
+            exit 1
+          }
 
   - task: NodeTool@0
     displayName: 'Install Node.js'
@@ -99,9 +122,9 @@ steps:
       CLIENT_TIER: '${{ parameters.tier }}'
       CLIENT_SCENARIO: '${{ parameters.scenario }}'
       # Per-tier results dir (keyed by safeTestCaseId, same key the artifacts use).
-      # All tiers run as sequential steps in ONE job sharing this filesystem, and
-      # emitMetric APPENDS — a shared dir would let tier N read tier N-1's NDJSON
-      # and republish it under tier N's metadata. Per-tier dirs keep them isolated.
+      # Each tier now has its own job and agent; the per-tier dir is kept so the
+      # artifact layout stays the same, and as a guard should tiers ever share
+      # a job again (emitMetric APPENDS).
       CLIENT_RESULTS_DIR: '$(System.DefaultWorkingDirectory)/client-results/$(safeTestCaseId)'
     inputs:
       targetType: 'inline'
@@ -116,7 +139,7 @@ steps:
   # succeededOrFailed so it still prints when some specs failed.
   - task: PowerShell@2
     displayName: 'Summarize client metrics [${{ parameters.testCaseId }}]'
-    condition: succeededOrFailed()
+    condition: and(succeededOrFailed(), ne(variables['safeTestCaseId'], ''))
     inputs:
       targetType: 'inline'
       script: |
@@ -126,7 +149,9 @@ steps:
         foreach ($f in Get-ChildItem -Path $dir -Filter *.ndjson) {
           foreach ($line in Get-Content $f.FullName) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            $m = $line | ConvertFrom-Json
+            # A line cut short when Playwright was killed mid-write is skipped,
+            # as publish-client-results.ps1 does; this step only prints.
+            try { $m = $line | ConvertFrom-Json } catch { Write-Host "Skipping an unreadable line in $($f.Name)"; continue }
             if ($m.metric -eq 'time_to_first_edit') { $ttfe = $m; continue }
             $loads.Add([pscustomobject][ordered]@{
               Metric    = $m.metric
@@ -151,7 +176,7 @@ steps:
 
   - task: AzureCLI@2
     displayName: 'Publish client results [${{ parameters.testCaseId }}]'
-    condition: succeededOrFailed()
+    condition: and(succeededOrFailed(), ne(variables['safeTestCaseId'], ''))
     continueOnError: true
     inputs:
       azureSubscription: '$(serviceConnection)'
@@ -179,7 +204,7 @@ steps:
 
   - task: PublishBuildArtifacts@1
     displayName: 'Publish client artifacts [${{ parameters.testCaseId }}]'
-    condition: succeededOrFailed()
+    condition: and(succeededOrFailed(), ne(variables['safeTestCaseId'], ''))
     continueOnError: true
     inputs:
       PathtoPublish: '$(System.DefaultWorkingDirectory)/client-results/$(safeTestCaseId)'
@@ -190,7 +215,7 @@ steps:
   # NDJSON in client-results/) so it's downloadable per tier alongside the metrics.
   - task: PublishBuildArtifacts@1
     displayName: 'Publish Playwright report [${{ parameters.testCaseId }}]'
-    condition: succeededOrFailed()
+    condition: and(succeededOrFailed(), ne(variables['safeTestCaseId'], ''))
     continueOnError: true
     inputs:
       PathtoPublish: '$(System.DefaultWorkingDirectory)/loadtests/scenarios/${{ parameters.scenario }}/client/playwright-report'

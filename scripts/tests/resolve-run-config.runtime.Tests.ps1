@@ -123,6 +123,26 @@ Describe 'resolve-run-config Umbraco major -> .NET runtime map' {
         $out | Should -Match '8 case\(s\), about 184 min'
     }
 
+    It 'refuses a build whose provisioning cannot fit in one hosted job' {
+        $prov = {
+            param($Version, $Preset)
+            pwsh -NoProfile -File "$PSScriptRoot/../resolve-run-config.ps1" `
+                -Profile standard -UmbracoVersion $Version -Scenario Default `
+                -RunStarter True -RunStandard True -RunPro True -RunEnterprise True `
+                -PoolDtuOverride Auto -AppSkuOverride Auto -SeederPresetOverride $Preset `
+                -Workload frontend -WorkspaceRoot $ws -SkipNuGetCheck 2>&1
+        }
+        # 2 versions x 4 tiers x (8 + 30) min on Massive = 304 min fits, with a
+        # warning that seeding to its limit (8 x 128) would not.
+        $out = (& $prov '13.0.0,17.0.0' 'Massive') -join "`n"
+        $LASTEXITCODE | Should -Be 0
+        $out | Should -Match 'up to 1024 if seeding runs to its limit'
+        # 3 versions x 4 tiers x 38 = 456 min does not.
+        $out = (& $prov '13.0.0,13.0.1,17.0.0' 'Massive') -join "`n"
+        $LASTEXITCODE | Should -Not -Be 0
+        $out | Should -Match 'Provisioning 12 case\(s\) on the Massive preset would take about 456 minutes'
+    }
+
     It 'rejects a mapped major whose seeder has not shipped' {
         $out = (& $run '16.0.0') -join "`n"
         $LASTEXITCODE | Should -Not -Be 0

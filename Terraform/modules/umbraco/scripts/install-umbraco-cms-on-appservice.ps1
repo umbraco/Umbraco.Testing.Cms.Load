@@ -6,6 +6,12 @@
 # credentials in env vars (ARM_CLIENT_ID + ARM_TENANT_ID + one of
 # ARM_CLIENT_SECRET / ARM_OIDC_TOKEN). Stops the App Service when done so the
 # load-test step can start cleanly later.
+#
+# A failure of this one case (build, deploy, seeder failed or timed out) is
+# written to the seeder result file. In the pipeline (TF_BUILD set) the script
+# then exits 0, so Terraform carries on with the other cases and the load-test
+# stage skips this one; run locally it exits 1 as before. A missing input that
+# would fail every case (credentials, seeder-versions.json) always exits 1.
 
 [CmdletBinding()]
 param (
@@ -100,6 +106,61 @@ Write-Host "========================================" -ForegroundColor Cyan
 # ~5-8 minute build cost once per (version, scenario) the first time it's
 # touched. Cleanup happens in the finally{} block regardless of outcome.
 
+# Log in as the pipeline's service principal. Called before the deploy and
+# again before every stop: on the Large and Massive presets the seeder wait
+# runs 60-120 minutes, past the access token's lifetime, and under workload
+# identity federation az cannot refresh it from the long-expired job-start
+# assertion (AADSTS700024). WIF (federated token) takes priority over
+# client-secret auth when both are set.
+function Connect-Azure {
+    Write-Host "Authenticating to Azure..."
+    if ($env:ARM_OIDC_TOKEN) {
+        # Job-start ARM_OIDC_TOKEN can expire before later serial cases get here
+        # (AADSTS700024) — mint a fresh idToken at point of use when possible.
+        $oidcToken = $env:ARM_OIDC_TOKEN
+        if ($env:ARM_OIDC_REQUEST_URI -and $env:ARM_SERVICE_CONNECTION_ID -and $env:SYSTEM_ACCESSTOKEN) {
+            try {
+                $oidcUri = "$($env:ARM_OIDC_REQUEST_URI)?api-version=7.1&serviceConnectionId=$($env:ARM_SERVICE_CONNECTION_ID)"
+                $fresh = Invoke-RestMethod -Method Post -Uri $oidcUri -ContentType 'application/json' `
+                    -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" }
+                if ($fresh.oidcToken) {
+                    Write-Host "Using freshly minted OIDC token."
+                    $oidcToken = $fresh.oidcToken
+                }
+            } catch {
+                Write-Warning "Fresh OIDC token request failed ($($_.Exception.Message)); falling back to job-start token."
+            }
+        }
+        az login --service-principal --username $env:ARM_CLIENT_ID --tenant $env:ARM_TENANT_ID --federated-token $oidcToken | Out-Null
+    } else {
+        az login --service-principal --username $env:ARM_CLIENT_ID --password $env:ARM_CLIENT_SECRET --tenant $env:ARM_TENANT_ID | Out-Null
+    }
+
+    # Pin the subscription explicitly — `az login` defaults to whichever sub the SP
+    # happens to land on, which for multi-sub SPs is not necessarily the one Terraform
+    # just provisioned the App Service in. ARM_SUBSCRIPTION_ID is set by the pipeline
+    # and inherits into this local-exec process.
+    if ($env:ARM_SUBSCRIPTION_ID) {
+        az account set --subscription $env:ARM_SUBSCRIPTION_ID
+    } else {
+        Write-Warning "ARM_SUBSCRIPTION_ID not set; deploy will target the SP's default subscription."
+    }
+}
+
+# Runs $Action, and again after 15 and 45 s if it throws (a native command's
+# non-zero exit throws here, see $PSNativeCommandUseErrorActionPreference).
+function Invoke-WithRetry {
+    param([Parameter(Mandatory)] [string]$What, [Parameter(Mandatory)] [scriptblock]$Action)
+    $delays = @(15, 45)
+    for ($i = 0; ; $i++) {
+        try { return (& $Action) }
+        catch {
+            if ($i -ge $delays.Count) { throw }
+            Write-Host "  $What failed ($($_.Exception.Message.Split([Environment]::NewLine)[0])); retrying in $($delays[$i]) s..."
+            Start-Sleep -Seconds $delays[$i]
+        }
+    }
+}
 # Clean any leftover from a previous failed run, otherwise dotnet new would fail.
 if (Test-Path -LiteralPath $buildDirName) {
     Write-Host "Cleaning leftover build dir: $buildDirName"
@@ -135,8 +196,13 @@ try {
     # Wrap so a re-run on a warm agent (or local-dev re-apply) is a no-op, but
     # warn rather than swallow silently - the only other realistic failure here
     # is a config/argument problem in this script itself, worth surfacing.
-    try { dotnet nuget add source "https://www.myget.org/F/umbracoprereleases/api/v3/index.json" -n "Umbraco Prereleases" 2>$null | Out-Null } catch { Write-Warning "Adding 'Umbraco Prereleases' nuget source failed (may already exist): $($_.Exception.Message)" }
-    try { dotnet nuget add source "https://www.myget.org/F/umbraconightly/api/v3/index.json" -n "Umbraco Nightly" 2>$null | Out-Null } catch { Write-Warning "Adding 'Umbraco Nightly' nuget source failed (may already exist): $($_.Exception.Message)" }
+    # Prerelease versions only: NuGet queries every source for every package,
+    # and an unreachable feed fails the restore (NU1301) even when nuget.org
+    # has the package - a stable version must not depend on MyGet being up.
+    if ($UmbracoVersion -match '-') {
+        try { dotnet nuget add source "https://www.myget.org/F/umbracoprereleases/api/v3/index.json" -n "Umbraco Prereleases" 2>$null | Out-Null } catch { Write-Warning "Adding 'Umbraco Prereleases' nuget source failed (may already exist): $($_.Exception.Message)" }
+        try { dotnet nuget add source "https://www.myget.org/F/umbraconightly/api/v3/index.json" -n "Umbraco Nightly" 2>$null | Out-Null } catch { Write-Warning "Adding 'Umbraco Nightly' nuget source failed (may already exist): $($_.Exception.Message)" }
+    }
 
     # The version separator depends on the SDK that runs here (the pinned one):
     # '@' replaces the deprecated '::', but SDK 8 does not know '@' and exits
@@ -237,39 +303,7 @@ try {
     # cache, we must complete the deploy before tearing down the build tree.
     Set-Location -LiteralPath $terraformCwd
 
-    # WIF (federated token) takes priority over client-secret auth when both are set.
-    Write-Host "Authenticating to Azure..."
-    if ($env:ARM_OIDC_TOKEN) {
-        # Job-start ARM_OIDC_TOKEN can expire before later serial cases get here
-        # (AADSTS700024) — mint a fresh idToken at point of use when possible.
-        $oidcToken = $env:ARM_OIDC_TOKEN
-        if ($env:ARM_OIDC_REQUEST_URI -and $env:ARM_SERVICE_CONNECTION_ID -and $env:SYSTEM_ACCESSTOKEN) {
-            try {
-                $oidcUri = "$($env:ARM_OIDC_REQUEST_URI)?api-version=7.1&serviceConnectionId=$($env:ARM_SERVICE_CONNECTION_ID)"
-                $fresh = Invoke-RestMethod -Method Post -Uri $oidcUri -ContentType 'application/json' `
-                    -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" }
-                if ($fresh.oidcToken) {
-                    Write-Host "Using freshly minted OIDC token."
-                    $oidcToken = $fresh.oidcToken
-                }
-            } catch {
-                Write-Warning "Fresh OIDC token request failed ($($_.Exception.Message)); falling back to job-start token."
-            }
-        }
-        az login --service-principal --username $env:ARM_CLIENT_ID --tenant $env:ARM_TENANT_ID --federated-token $oidcToken | Out-Null
-    } else {
-        az login --service-principal --username $env:ARM_CLIENT_ID --password $env:ARM_CLIENT_SECRET --tenant $env:ARM_TENANT_ID | Out-Null
-    }
-
-    # Pin the subscription explicitly — `az login` defaults to whichever sub the SP
-    # happens to land on, which for multi-sub SPs is not necessarily the one Terraform
-    # just provisioned the App Service in. ARM_SUBSCRIPTION_ID is set by the pipeline
-    # and inherits into this local-exec process.
-    if ($env:ARM_SUBSCRIPTION_ID) {
-        az account set --subscription $env:ARM_SUBSCRIPTION_ID
-    } else {
-        Write-Warning "ARM_SUBSCRIPTION_ID not set; deploy will target the SP's default subscription."
-    }
+    Connect-Azure
 
     # Ensure the app is running before deploy/poll (idempotent - no-op if
     # already running). A local re-apply against the SAME existing App Service
@@ -278,11 +312,19 @@ try {
     # from this same script's own end-of-run stop on a prior local run —
     # without this, the seeder-status poll below fails for the full timeout
     # window even though the redeploy succeeded.
-    az webapp start -n $AppServiceName -g $ResourceGroupName | Out-Null
+    Invoke-WithRetry -What 'az webapp start' -Action { az webapp start -n $AppServiceName -g $ResourceGroupName | Out-Null }
 
     $deployZip = Join-Path $absoluteBuildDir "$nameToApp/publish.zip"
     Write-Host "Deploying to App Service: $AppServiceName..."
-    az webapp deployment source config-zip --src $deployZip -n $AppServiceName -g $ResourceGroupName
+    # The SCM site of a just-created app can answer a transient 502/409;
+    # deploying the same zip again is safe.
+    Invoke-WithRetry -What 'zip deploy' -Action { az webapp deployment source config-zip --src $deployZip -n $AppServiceName -g $ResourceGroupName }
+}
+catch {
+    # Handled below, once the helpers exist: this case fails, not the build.
+    # The full error first, as an uncaught one would have shown it.
+    Write-Host ($_ | Out-String)
+    $installError = $_.Exception.Message.Split([Environment]::NewLine)[0]
 }
 finally {
     # Restore cwd and clean the build dir on every path (success and failure).
@@ -296,17 +338,70 @@ finally {
 function Write-SeederResult {
     param(
         [Parameter(Mandatory)] [string]$Status,
-        [Nullable[double]]$DurationSeconds = $null
+        [Nullable[double]]$DurationSeconds = $null,
+        [string]$Reason = ''
     )
     $payload = [ordered]@{
         status           = $Status
         duration_seconds = $DurationSeconds
     }
+    if ($Reason) { $payload.reason = $Reason }
     $dir = Split-Path -Parent $SeederResultPath
     if ($dir -and -not (Test-Path $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
     $payload | ConvertTo-Json -Compress | Set-Content -Path $SeederResultPath -Encoding utf8
+}
+
+# Best-effort `az webapp stop` with retries. Azure's management API can return
+# a transient 503 ('Service Unavailable') right after a deployment finishes,
+# even though the resource is healthy. Retrying with short backoff handles the
+# common case; if all retries fail, log a warning and continue — the App
+# Service stays running but the load-test stage's `az webapp start` is
+# idempotent, so nothing functional breaks downstream.
+function Stop-AppServiceBestEffort {
+    param([Parameter(Mandatory)] [string]$Name, [Parameter(Mandatory)] [string]$ResourceGroup)
+    try { Connect-Azure } catch { Write-Warning "Azure login before the stop failed: $($_.Exception.Message.Split([Environment]::NewLine)[0])" }
+    $delays = @(5, 10, 20)
+    for ($i = 0; $i -lt $delays.Count; $i++) {
+        $prevPref = $PSNativeCommandUseErrorActionPreference
+        $PSNativeCommandUseErrorActionPreference = $false
+        try {
+            az webapp stop -n $Name -g $ResourceGroup
+            $exit = $LASTEXITCODE
+        } finally {
+            $PSNativeCommandUseErrorActionPreference = $prevPref
+        }
+        if ($exit -eq 0) { return $true }
+        $isLast = ($i -eq $delays.Count - 1)
+        if ($isLast) {
+            Write-Host "##vso[task.logissue type=warning]az webapp stop failed after $($delays.Count) attempts (last exit $exit). App Service stays running until the load-test stage starts it."
+            return $false
+        }
+        Write-Host "  az webapp stop exit $exit; retrying in $($delays[$i])s..."
+        Start-Sleep -Seconds $delays[$i]
+    }
+    return $false
+}
+
+# This case failed: record why, stop its site, and end the script. In the
+# pipeline the exit is 0 so Terraform carries on with the other cases; the
+# load-test job reads the status and skips this case (templates/load-test-job.yml).
+function Exit-CaseFailed {
+    param([Parameter(Mandatory)] [string]$Status, [Parameter(Mandatory)] [string]$Reason)
+    if (-not (Test-Path -LiteralPath $SeederResultPath)) { Write-SeederResult -Status $Status -Reason $Reason }
+    Write-Host ""
+    Write-Host "##vso[task.logissue type=error]Umbraco $UmbracoVersion on $AppServiceName failed ($Status): $Reason"
+    Stop-AppServiceBestEffort -Name $AppServiceName -ResourceGroup $ResourceGroupName | Out-Null
+    if ($env:TF_BUILD) {
+        Write-Host "Continuing with the other cases; the load test skips this one." -ForegroundColor Red
+        exit 0
+    }
+    exit 1
+}
+
+if ($installError) {
+    Exit-CaseFailed -Status 'InstallFailed' -Reason $installError
 }
 
 # Wait for the data seeder to finish. The polling doubles as App Service warm-up.
@@ -315,6 +410,9 @@ $maxAttemptsByPreset = @{ Small = 60; Medium = 180; Large = 360; Massive = 720 }
 $maxAttempts = $maxAttemptsByPreset[$SeederPreset] ?? 360
 Write-Host "Seeder timeout for preset '$SeederPreset': $($maxAttempts * 10 / 60) minutes."
 $attempt = 0
+# By the clock, not by attempts: each attempt is a 10 s sleep plus a request of
+# up to 30 s, so a cold or hung site stretched "30 minutes" towards two hours.
+$seederDeadline = (Get-Date).AddSeconds($maxAttempts * 10)
 $seederComplete = $false
 $seederSuccess  = $false
 # A plain IIS 404 on the status URL means the worker is not running the
@@ -330,7 +428,7 @@ $restartedOnce   = $false
 Write-Host ""
 Write-Host "Waiting for data seeder to complete..." -ForegroundColor Yellow
 
-while ($attempt -lt $maxAttempts -and -not $seederComplete) {
+while ((Get-Date) -lt $seederDeadline -and -not $seederComplete) {
     Start-Sleep -Seconds 10
     $attempt++
 
@@ -387,10 +485,16 @@ while ($attempt -lt $maxAttempts -and -not $seederComplete) {
         }
         # Status as well as the 503: a 200 carrying Status="Failed" otherwise
         # looks like "still working" for the whole timeout budget.
+        # A 503 with an empty body comes from the front end or the ASP.NET Core
+        # module while the app starts or restarts ('' | ConvertFrom-Json is
+        # $null, not an error), not from the seeder: keep waiting.
+        elseif ($seederStatusCode -eq 503 -and $null -eq $responseBody) {
+            Write-Host "  [$attempt/$maxAttempts] HTTP 503 with no body (app starting); retrying..."
+        }
         elseif ($seederStatusCode -eq 503 -or $responseBody.Status -eq "Failed") {
             Write-Host ""
             Write-Host "ERROR: Seeder reported failure (HTTP $seederStatusCode, Status=$($responseBody.Status)) - $($responseBody.ErrorMessage)" -ForegroundColor Red
-            Write-SeederResult -Status "Failed"
+            Write-SeederResult -Status "Failed" -Reason "the data seeder reported failure (HTTP $seederStatusCode): $($responseBody.ErrorMessage)"
             $seederComplete = $true
         }
         else {
@@ -406,45 +510,13 @@ while ($attempt -lt $maxAttempts -and -not $seederComplete) {
     }
 }
 
-# Best-effort `az webapp stop` with retries. Azure's management API can return
-# a transient 503 ('Service Unavailable') right after a deployment finishes,
-# even though the resource is healthy. Retrying with short backoff handles the
-# common case; if all retries fail, log a warning and continue — the App
-# Service stays running but the load-test stage's `az webapp start` is
-# idempotent, so nothing functional breaks downstream.
-function Stop-AppServiceBestEffort {
-    param([Parameter(Mandatory)] [string]$Name, [Parameter(Mandatory)] [string]$ResourceGroup)
-    $delays = @(5, 10, 20)
-    for ($i = 0; $i -lt $delays.Count; $i++) {
-        $prevPref = $PSNativeCommandUseErrorActionPreference
-        $PSNativeCommandUseErrorActionPreference = $false
-        try {
-            az webapp stop -n $Name -g $ResourceGroup
-            $exit = $LASTEXITCODE
-        } finally {
-            $PSNativeCommandUseErrorActionPreference = $prevPref
-        }
-        if ($exit -eq 0) { return $true }
-        $isLast = ($i -eq $delays.Count - 1)
-        if ($isLast) {
-            Write-Host "##vso[task.logissue type=warning]az webapp stop failed after $($delays.Count) attempts (last exit $exit). App Service stays running until the load-test stage starts it."
-            return $false
-        }
-        Write-Host "  az webapp stop exit $exit; retrying in $($delays[$i])s..."
-        Start-Sleep -Seconds $delays[$i]
-    }
-    return $false
-}
-
 if (-not $seederSuccess) {
-    Write-Host ""
-    Write-Host "Seeder did not complete - stopping App Service and exiting non-zero" -ForegroundColor Red
-    # 503 path already wrote 'Failed'; this catches the loop-timeout case.
-    if (-not (Test-Path $SeederResultPath)) {
-        Write-SeederResult -Status "TimedOut"
+    if (Test-Path -LiteralPath $SeederResultPath) {
+        # The seeder reported failure; its result file already says why.
+        $written = Get-Content -LiteralPath $SeederResultPath -Raw | ConvertFrom-Json
+        Exit-CaseFailed -Status $written.status -Reason $written.reason
     }
-    Stop-AppServiceBestEffort -Name $AppServiceName -ResourceGroup $ResourceGroupName | Out-Null
-    exit 1
+    Exit-CaseFailed -Status 'TimedOut' -Reason "the data seeder did not finish within $($maxAttempts * 10 / 60) minutes"
 }
 
 # Stop the app service until the load-test step starts it again.

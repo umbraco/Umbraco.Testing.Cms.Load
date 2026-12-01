@@ -168,6 +168,18 @@ steps:
         Write-Host "##vso[task.setvariable variable=seededMediaImages]"
         Write-Host "##vso[task.setvariable variable=seededMediaFiles]"
 
+        # Provisioning carries on past a case it could not install or seed
+        # (install-umbraco-cms-on-appservice.ps1 records why). No load test
+        # against a site that isn't there or holds partial content: fail this
+        # case only. activeTestCaseId first, so this case still publishes its
+        # placeholder row and the regression check reports the tier as failed.
+        if ($seederStatus -in 'InstallFailed', 'Failed', 'TimedOut') {
+            $why = if ($seeder.reason) { ": $($seeder.reason)" } else { '' }
+            Write-Host "##vso[task.setvariable variable=activeTestCaseId]$testCaseId"
+            Write-Host "##vso[task.logissue type=error]$testCaseId was not installed and seeded during provisioning ($seederStatus$why). Skipping its load test; the next case still runs."
+            exit 1
+        }
+
         Write-Host "Case $testCaseId | host=$($tfOut.hostname) users=$($myCase.userAmount) duration=$($myCase.testDuration)s"
 
         # Marks this tier as attempted. The frontend publish steps only run when

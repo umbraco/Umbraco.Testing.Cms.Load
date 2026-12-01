@@ -331,8 +331,13 @@ stages:
 
         condition: always()
         steps:
+          # always() on the steps too, not only the job: the script comes from
+          # the checkout, and a cancel must still stop the apps.
+          - checkout: self
+            condition: always()
           - task: AzureCLI@2
             displayName: 'Stop all App Services'
+            condition: always()
             env:
               TEST_CASE_OUTPUTS: $(testCaseOutputs)
             inputs:

@@ -21,9 +21,15 @@ stages:
     jobs:
       - job: checkResourceGroupForCleanup
         displayName: Check resource group for cleanup
+        # always(): a job's default condition is succeeded(), which is false in a
+        # cancelled run. Skipped, it would leave isOurs empty, and the delete
+        # below (which needs isOurs == 'true') would never run - the cancelled
+        # run's resource group would bill until someone deleted it by hand.
+        condition: always()
         steps:
           - task: AzureCLI@2
             name: checkResourceGroup
+            condition: always()
             displayName: Check if resource group exists (and belongs to this run)
             inputs:
               azureSubscription: '$(serviceConnection)'
@@ -110,6 +116,7 @@ stages:
         steps:
           - task: AzureCLI@2
             displayName: Delete resource group
+            condition: always()
             retryCountOnTaskFailure: 5
             inputs:
               azureSubscription: '$(serviceConnection)'

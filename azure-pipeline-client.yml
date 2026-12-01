@@ -171,11 +171,18 @@ stages:
       monitoringDcrImmutableId:   $[ stageDependencies.ensureMonitoringInfra.ensure.outputs['ensureMon.MonitoringDcrImmutableId'] ]
       monitoringClientStreamName: $[ stageDependencies.ensureMonitoringInfra.ensure.outputs['ensureMon.MonitoringClientStreamName'] ]
     jobs:
-      - job: runClientMeasurements
-        displayName: Run Client Measurements
-        timeoutInMinutes: 360
-        steps:
-          - ${{ if eq(parameters.runStarter, true) }}:
+      # One job per tier, run one after the other (Starter, Standard, Pro,
+      # Enterprise, skipping tiers not queued). Each waits for the tier before
+      # it and runs whatever that tier's result, unless the build was cancelled:
+      # a failed tier ends only its own job, and starts with none of another
+      # tier's variables or files. Same pattern as azure-pipeline.yml's
+      # per-case jobs (templates/jobs/load-test-case-jobs.yml).
+      - ${{ if eq(parameters.runStarter, true) }}:
+        - job: client_Starter
+          displayName: Client measurements on Starter
+          condition: not(canceled())
+          timeoutInMinutes: 360
+          steps:
             - template: templates/jobs/client-measure-job.yml
               parameters:
                 testCaseId: "${{ replace(parameters.umbracoVersion, ' ', '') }}__Starter__Default"
@@ -186,7 +193,15 @@ stages:
                 logAnalyticsDceUri: $(monitoringDceUri)
                 logAnalyticsDcrImmutableId: $(monitoringDcrImmutableId)
                 logAnalyticsClientStreamName: $(monitoringClientStreamName)
-          - ${{ if eq(parameters.runStandard, true) }}:
+      - ${{ if eq(parameters.runStandard, true) }}:
+        - job: client_Standard
+          displayName: Client measurements on Standard
+          dependsOn:
+            - ${{ if eq(parameters.runStarter, true) }}:
+              - client_Starter
+          condition: not(canceled())
+          timeoutInMinutes: 360
+          steps:
             - template: templates/jobs/client-measure-job.yml
               parameters:
                 testCaseId: "${{ replace(parameters.umbracoVersion, ' ', '') }}__Standard__Default"
@@ -197,7 +212,17 @@ stages:
                 logAnalyticsDceUri: $(monitoringDceUri)
                 logAnalyticsDcrImmutableId: $(monitoringDcrImmutableId)
                 logAnalyticsClientStreamName: $(monitoringClientStreamName)
-          - ${{ if eq(parameters.runPro, true) }}:
+      - ${{ if eq(parameters.runPro, true) }}:
+        - job: client_Pro
+          displayName: Client measurements on Pro
+          dependsOn:
+            - ${{ if eq(parameters.runStandard, true) }}:
+              - client_Standard
+            - ${{ elseif eq(parameters.runStarter, true) }}:
+              - client_Starter
+          condition: not(canceled())
+          timeoutInMinutes: 360
+          steps:
             - template: templates/jobs/client-measure-job.yml
               parameters:
                 testCaseId: "${{ replace(parameters.umbracoVersion, ' ', '') }}__Pro__Default"
@@ -208,7 +233,19 @@ stages:
                 logAnalyticsDceUri: $(monitoringDceUri)
                 logAnalyticsDcrImmutableId: $(monitoringDcrImmutableId)
                 logAnalyticsClientStreamName: $(monitoringClientStreamName)
-          - ${{ if eq(parameters.runEnterprise, true) }}:
+      - ${{ if eq(parameters.runEnterprise, true) }}:
+        - job: client_Enterprise
+          displayName: Client measurements on Enterprise
+          dependsOn:
+            - ${{ if eq(parameters.runPro, true) }}:
+              - client_Pro
+            - ${{ elseif eq(parameters.runStandard, true) }}:
+              - client_Standard
+            - ${{ elseif eq(parameters.runStarter, true) }}:
+              - client_Starter
+          condition: not(canceled())
+          timeoutInMinutes: 360
+          steps:
             - template: templates/jobs/client-measure-job.yml
               parameters:
                 testCaseId: "${{ replace(parameters.umbracoVersion, ' ', '') }}__Enterprise__Default"
@@ -219,9 +256,28 @@ stages:
                 logAnalyticsDceUri: $(monitoringDceUri)
                 logAnalyticsDcrImmutableId: $(monitoringDcrImmutableId)
                 logAnalyticsClientStreamName: $(monitoringClientStreamName)
+
+      # Stop all apps so none run idle during the manual validation window.
+      # After every tier, and always() on the job and its steps so a cancelled
+      # run also stops them.
+      - job: stopAllAppServices
+        displayName: Stop all App Services
+        dependsOn:
+          - ${{ if eq(parameters.runStarter, true) }}:
+            - client_Starter
+          - ${{ if eq(parameters.runStandard, true) }}:
+            - client_Standard
+          - ${{ if eq(parameters.runPro, true) }}:
+            - client_Pro
+          - ${{ if eq(parameters.runEnterprise, true) }}:
+            - client_Enterprise
+        condition: always()
+        steps:
+          - checkout: self
+            condition: always()
           - task: AzureCLI@2
             displayName: 'Stop all App Services'
-            condition: succeededOrFailed()
+            condition: always()
             env:
               TEST_CASE_OUTPUTS: $(testCaseOutputs)
             inputs:
@@ -236,7 +292,9 @@ stages:
     dependsOn:
       - ensureMonitoringInfra
       - clientMeasure
-    condition: succeeded('clientMeasure')
+    # Also after a failed tier (the other tiers published), not after a cancel
+    # or when the measure stage never ran.
+    condition: and(succeeded('ensureMonitoringInfra'), in(dependencies.clientMeasure.result, 'Succeeded', 'SucceededWithIssues', 'Failed'))
     variables:
       monitoringDceUri:           $[ stageDependencies.ensureMonitoringInfra.ensure.outputs['ensureMon.MonitoringDceUri'] ]
       monitoringDcrImmutableId:   $[ stageDependencies.ensureMonitoringInfra.ensure.outputs['ensureMon.MonitoringDcrImmutableId'] ]

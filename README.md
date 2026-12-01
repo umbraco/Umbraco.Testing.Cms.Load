@@ -231,7 +231,7 @@ What to know:
 - Versions on different runtimes (17 on .NET 10, 19 on .NET 11) work: the agent installs both SDKs and each site's build is pinned to its own. At most two different SDKs per build.
 - Each version adds an install and a full test per tier, so two versions take about twice as long. Each case runs in its own job, one after the other, and a case that fails does not stop the ones after it. A Microsoft-hosted agent stops a job at 360 minutes, so validation refuses a load profile whose single case is estimated above 320 minutes, and only warns when the whole build is long (the resource group, and its bill, lives until the end).
 - The regression check reads the whole scenario when the versions span several majors; each version is still compared with its own history.
-- The browser pipeline (`azure-pipeline-client.yml`) takes one version per build.
+- The browser pipeline (`azure-pipeline-client.yml`) takes one version per build. Its tiers run as one job each, one after the other, like the load-test cases: a tier that fails does not stop the ones after it, and the client regression check still runs.
 
 ## Tiers
 
@@ -570,13 +570,18 @@ Queue-time validator (`scripts/prepare-test-cases.ps1` + `scripts/resolve-run-co
 
 ### `provision` failed
 
-Terraform fan-out broke. Look at the `Apply (testCase X)` job's logs.
+Terraform fan-out broke. Look at the `Terraform Apply` job's logs.
+
+**One case failing no longer fails provisioning.** When the install script cannot build, deploy or seed one case, it records why (status `InstallFailed`, `Failed` or `TimedOut`, with a reason, in that case's seeder result), stops that site, and lets Terraform carry on with the other cases. The "Extract Terraform outputs" step then lists each such case as an error and marks the job *succeeded with issues*; the load test (or browser measurement) of that case fails at its first step and publishes its placeholder row, and every other case runs normally. Provisioning fails outright only when every case failed, or for something that would fail them all (credentials, `seeder-versions.json`). Run locally, the script still exits non-zero on a failed case.
+
+Provisioning runs every case's install and seeding one after the other in a single job, which a Microsoft-hosted agent stops at 360 minutes. Validation estimates it (about 8 minutes per case plus typical seeding: 2/5/15/30 minutes for Small/Medium/Large/Massive) and refuses a queue estimated above 320 minutes; it warns when seeding every case to its time limit would pass 360.
 
 - **`A resource with the ID … already exists`**: a previous run's ephemeral RG wasn't cleaned up. Either delete it manually in the portal or pick a different `resourcePrefix`.
 - **App Service name too long**: shouldn't happen regardless of Umbraco version length anymore — the name is a hash of `test_case_id`, not the literal version/tier/scenario. If it still fires, `resource_name_prefix` itself is the one thing left that can overrun the 60-char cap; shorten it (≤16 chars). See [Name length](#name-length-long-umbraco-prereleases-break-the-60-char-app-service-cap) in Pitfalls. A long version string can still overrun the *SQL database* name's 128-char cap instead — its own precondition names that possibility explicitly.
-- **`dotnet build` failed**: the scenario's code overlay (Program.cs, Composers, etc.) has a compile error. Check the install-script log under `local-exec`.
-- **Seeder timeout**: install script polls `/umbraco/api/seederstatus/status` and gives up after the per-preset cap (10/30/60/120 min for Small/Medium/Large/Massive). Pick a smaller preset or raise the cap in the install script.
-- **`az webapp stop` returned 503**: transient — the install script retries 3× with 5/10/20s backoff and fails the apply only after all retries exhaust. Re-queue.
+- **`dotnet build` failed** (`InstallFailed`): the scenario's code overlay (Program.cs, Composers, etc.) has a compile error. Check the install-script log under `local-exec`; the full error is printed before the case is marked failed.
+- **Seeder timeout** (`TimedOut`): install script polls `/umbraco/api/seederstatus/status` and gives up after the per-preset cap (10/30/60/120 min by the clock for Small/Medium/Large/Massive). Pick a smaller preset or raise the cap in the install script.
+- **Transient Azure errors**: the start and the zip deploy are retried twice (15 and 45 s apart), and the final `az webapp stop` 3× with 5/10/20 s backoff after a fresh login, so a long seeder wait cannot leave it with an expired token. A stop that still fails only warns.
+- **NuGet `NU1301` on a stable version**: the MyGet prerelease and nightly feeds are added only for prerelease versions (a `-` in the version), so a stable version depends on nuget.org alone.
 
 ### `loadTest` failed (or completed with errors)
 
@@ -1133,7 +1138,7 @@ A scenario's `AdditionalSetup/appsettings.json` is **merged into the base App Se
 
 ### Capacity: Massive preset is slow
 
-The seeder timeout for Massive is **120 minutes per case** (10s polling × 720 attempts) — the worst-case ceiling, not the typical seed time (30-60 min per the Data Seeder Presets table). A full 4-tier Massive run can take ~6-8 hours in the apply stage alone before any load testing happens. The Terraform Apply task has a 720-minute budget, so this fits, but you're using most of it.
+The seeder timeout for Massive is **120 minutes per case** (10s polling × 720 attempts) — the worst-case ceiling, not the typical seed time (30-60 min per the Data Seeder Presets table). A full 4-tier Massive run can take hours in the apply stage alone before any load testing happens, and that stage is one job, which a Microsoft-hosted agent stops at 360 minutes. Validation refuses a queue whose provisioning is estimated above 320 minutes (see [`provision` failed](#provision-failed)); split a large Massive comparison over several builds.
 
 Practical guidance: use Massive when you specifically need the data volume. For most baselining and comparison work, Medium (the `standard` profile) is the right grain — and runs in a fraction of the time.
 
