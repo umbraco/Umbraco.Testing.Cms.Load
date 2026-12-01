@@ -99,7 +99,8 @@ $cells = Get-HistoryCells `
     -Sampler $Sampler `
     -RunId $RunId `
     -AttemptedVersionTiers ([ref]$attemptedVersionTiers) `
-    -AttemptedPlans ([ref]$attemptedPlans)
+    -AttemptedPlans ([ref]$attemptedPlans) `
+    -KeepPartialCandidate
 
 # Cross-check Log Analytics for (version, tier) combos this run touched but
 # blob storage never saw — the "no_results_dir" branch of
@@ -209,6 +210,10 @@ $missing      = @()
 
 # Reused by the Log Analytics block below, so it can't re-sort and disagree.
 $candidateByCell = @{}
+# Cells graded on a 'partial_engines' candidate: some of the run's engine files
+# could not be read, so its numbers rest on the others. Graded (a slow run must
+# not pass because one file was unreadable) and named in the report.
+$partialCells = @()
 
 foreach ($cellKey in $cells.Keys) {
     $sorted = @($cells[$cellKey] |
@@ -238,6 +243,7 @@ foreach ($cellKey in $cells.Keys) {
     }
     $candidate = $sorted[$candIndex]
     $candidateByCell[$cellKey] = $candidate
+    if ($candidate.parse_status -eq 'partial_engines') { $partialCells += "$version / $tier / $samp" }
 
     # Like-for-like baseline: a run only compares against PRIOR runs that drove
     # the SAME load — same VU count, spawn rate, and duration. This keeps a ramp
@@ -259,13 +265,13 @@ foreach ($cellKey in $cells.Keys) {
     # "Prior" = later in the descending sort, so a pinned candidate compares only
     # against runs older than itself.
     # Get-ComparisonKey = load + methodology + setup (SKU, DTU cap, seeder
-    # preset and build): an override run is a different test, not a data point.
-    # And the processor where both rows record it (Test-SameProcessor): a run
-    # that landed on another processor family is not a regression of the code.
+    # preset and build, and processor): an override run is a different test,
+    # not a data point, and a run that landed on another processor family is
+    # not a regression of the code.
     $candKey       = Get-ComparisonKey $candidate
     $older         = @($sorted | Select-Object -Skip ($candIndex + 1))
     $priorRuns     = @($older |
-        Where-Object { (Get-ComparisonKey $_) -eq $candKey -and (Test-SameProcessor $_ $candidate) } |
+        Where-Object { (Get-ComparisonKey $_) -eq $candKey } |
         Select-Object -First $BaselineWindow)
     $priorRunCount = $priorRuns.Count
 
@@ -357,6 +363,10 @@ if ($RunId) {
 [void]$out.AppendLine()
 [void]$out.AppendLine("**Result:** $($regressions.Count) regressions, $($improvements.Count) improvements, $($stable.Count) stable, $($insufficient.Count) cells skipped (insufficient baseline), $($missing.Count) cells with no candidate row.")
 [void]$out.AppendLine()
+if ($partialCells.Count -gt 0) {
+    [void]$out.AppendLine("> **Graded on part of the run:** some engine result files of this run could not be read (``parse_status = partial_engines``), so these cells rest on the engines that could: $($partialCells -join ', '). Their numbers come from fewer requests than usual; the run does not become a baseline for later runs.")
+    [void]$out.AppendLine()
+}
 
 function Add-CellTable {
     param([System.Text.StringBuilder] $sb, [object[]] $rows, [string] $title)
@@ -416,6 +426,11 @@ foreach ($k in $candidateByCell.Keys) {
 $deadVersionTiers = if ($Sampler) { @() } else { @($attemptedVersionTiers.Keys | Where-Object { -not $publishedVersionTiers.ContainsKey($_) } | Sort-Object) }
 $deadSet = @{}
 foreach ($vt in $deadVersionTiers) { $deadSet[$vt] = $true }
+# (version, tier) pairs this run attempted but did not fully publish: the dead
+# tiers plus those with a plan that failed or published only part of its cells.
+# The status rows below report them as 'incomplete', never as 'pass'.
+$incompleteVersionTiers = @{}
+foreach ($vt in $deadVersionTiers) { $incompleteVersionTiers[$vt] = $true }
 
 if ($missing.Count -gt 0 -or $deadVersionTiers.Count -gt 0) {
     # Same (version, tier) scope as $missing above, so numerator and denominator
@@ -463,6 +478,9 @@ if ($missing.Count -gt 0 -or $deadVersionTiers.Count -gt 0) {
             ForEach-Object { "$($_.Version) / $($_.Tier)" } | Sort-Object -Unique)
         if ($failedOn.Count -gt 0) {
             $missingPartialPlans += $grp.Name
+            foreach ($c in $grp.Group) {
+                if ($attemptedPlans.ContainsKey("$($c.Version)__$($c.Tier)__$($grp.Name)")) { $incompleteVersionTiers["$($c.Version)__$($c.Tier)"] = $true }
+            }
             [void]$out.AppendLine("- **$($grp.Name)**: attempted on $($failedOn -join ', ') but published no metric rows there - the plan fast-failed or every row was filtered. Check its Load Test and publish steps.")
             continue
         }
@@ -471,6 +489,7 @@ if ($missing.Count -gt 0 -or $deadVersionTiers.Count -gt 0) {
             continue
         }
         $missingPartialPlans += $grp.Name
+        foreach ($c in $grp.Group) { $incompleteVersionTiers["$($c.Version)__$($c.Tier)"] = $true }
         $why = if ($wholePlan) { "all $total" } else { "$($grp.Count) of $total" }
         [void]$out.AppendLine("- **$($grp.Name)**: $why cell(s) absent - this run didn't publish them. Check the publish step.")
         foreach ($c in ($grp.Group | Sort-Object Sampler, Version, Tier)) {
@@ -504,6 +523,9 @@ if ($regressions.Count -gt 0) {
 # publish-side problem, not a perf verdict — warn rather than fail, but don't let
 # it pass silently (that silence is what made the un-pinned gate misleading).
 # Partial absences only - see the classification above.
+if ($partialCells.Count -gt 0) {
+    Write-Host "##vso[task.logissue type=warning]Run '$RunId' was graded on part of its engine files for $($partialCells.Count) cell(s) (parse_status partial_engines). See the regression report."
+}
 if ($RunId -and $missingPartialPlans.Count -gt 0) {
     Write-Host "##vso[task.logissue type=warning]No comparable rows from run '$RunId' for: $($missingPartialPlans -join ', '). Either the publish step didn't land every cell, or the rows were filtered (a skipWarmup run is excluded as cold_start). See 'Candidate missing' in the report."
 }
@@ -559,6 +581,20 @@ if ($LogAnalyticsDceUri -and $LogAnalyticsDcrImmutableId -and $LogAnalyticsStrea
         if ($isReg)   { $g.regressed_samplers.Add($samp) }
         if ($isInsuf) { $g.insufficient_count++ }
     }
+    # A tier that published nothing has no candidate cell, so no group yet.
+    if ($RunId) {
+        foreach ($vt in $incompleteVersionTiers.Keys) {
+            $p = $vt -split '__', 2
+            $groupKey = "$RunId|$Scenario|$($p[0])|$($p[1])"
+            if (-not $statusByGroup.ContainsKey($groupKey)) {
+                $statusByGroup[$groupKey] = [pscustomobject]@{
+                    run_id = $RunId; scenario = $Scenario; umbraco_version = $p[0]; infra_tier = $p[1]
+                    regressed_samplers = New-Object System.Collections.Generic.List[string]
+                    insufficient_count = 0; checked_count = 0
+                }
+            }
+        }
+    }
 
     if ($statusByGroup.Count -gt 0) {
         $now = (Get-Date).ToUniversalTime().ToString("o")
@@ -566,6 +602,9 @@ if ($LogAnalyticsDceUri -and $LogAnalyticsDcrImmutableId -and $LogAnalyticsStrea
             $regressedList = ($g.regressed_samplers -join ',')
             $verdict =
                 if ($g.regressed_samplers.Count -gt 0) { 'regress' }
+                # Before 'insufficient' and 'pass': cells this run should have
+                # published are absent, so neither verdict would be true.
+                elseif ($incompleteVersionTiers.ContainsKey("$($g.umbraco_version)__$($g.infra_tier)")) { 'incomplete' }
                 elseif ($g.insufficient_count -eq $g.checked_count) { 'insufficient' }
                 else { 'pass' }
             [pscustomobject]@{

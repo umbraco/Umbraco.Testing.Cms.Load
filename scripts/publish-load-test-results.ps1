@@ -160,18 +160,24 @@ try {
 }
 
 # The processor the site ran on, from the Heartbeat's start-up line in the
-# Umbraco log the job saved beside the results (umbraco-logs/). The last such
-# line is the process that served the load test. Null for other scenarios,
-# whose sites do not log it. Best-effort, like the seeder build above.
+# Umbraco log the job saved beside the results (umbraco-logs/). The latest such
+# line by its own timestamp is the process that served the load test: the log
+# files are named UmbracoTraceLog.<machine>.<date>.json, so after a site moved
+# to another worker the file sorting last by name can be the older machine's.
+# Null for other scenarios, whose sites do not log it. Best-effort, like the
+# seeder build above.
 $processor = $null
 try {
     $logDir = Join-Path $ResultsDir 'umbraco-logs'
     if (Test-Path -LiteralPath $logDir) {
-        foreach ($logFile in @(Get-ChildItem -LiteralPath $logDir -Filter 'UmbracoTraceLog*.json' -File | Sort-Object Name)) {
+        $latestStart = [datetime]::MinValue
+        foreach ($logFile in @(Get-ChildItem -LiteralPath $logDir -Filter 'UmbracoTraceLog*.json' -File)) {
             foreach ($line in [System.IO.File]::ReadLines($logFile.FullName)) {
                 if (-not $line.Contains('LoadTestHeartbeat started:')) { continue }
-                $p = [string]($line | ConvertFrom-Json).Processor
-                if ($p) { $processor = $p }
+                $entry = $line | ConvertFrom-Json
+                $p = [string]$entry.Processor
+                $at = ([datetime]$entry.'@t').ToUniversalTime()
+                if ($p -and $at -ge $latestStart) { $processor = $p; $latestStart = $at }
             }
         }
     }
@@ -938,6 +944,9 @@ else {
 # downgrade parse_status so the fallback row doesn't claim "ok" with no data.
 if ($rows.Count -eq 0) {
     if ($metadata.parse_status -eq "ok") { $metadata.parse_status = "ok_no_samples" }
+    # Every engine file failed to parse: nothing was measured, so this is a
+    # placeholder like 'no_metrics', not part of a run ('partial_engines').
+    if ($metadata.parse_status -eq "partial_engines" -and $parsedEngines -eq 0) { $metadata.parse_status = "no_metrics" }
     $rows = @([pscustomobject]$metadata)
 }
 

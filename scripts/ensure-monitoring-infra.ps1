@@ -83,8 +83,8 @@ $columns = @(
     # and regression baselines group by - majors have changed seeder build.
     @{ name = "seeder_package_version";                 type = "string"   }
     # The processor the site ran on (Heartbeat runs only; empty otherwise).
-    # Medians and baselines keep runs on different processors apart where both
-    # record it (Test-SameProcessor in _history-helpers.ps1).
+    # Part of the setup key medians and baselines group by (Get-ProcessorKey
+    # in _history-helpers.ps1); an empty value is a setup of its own.
     @{ name = "processor";                              type = "string"   }
     # What the seeder actually created, from /umbraco/api/seederstatus/inventory
     # at warm-up. Lets a cross-version comparison check the sites held the same

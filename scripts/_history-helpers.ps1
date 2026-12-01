@@ -137,7 +137,7 @@ function Get-SetupKey {
             if ($null -eq $started -or $started -lt $script:Legacy18OwnSeederFrom) { $seeder = $script:LegacySeederBuilds['17'] }
         }
     }
-    "$($Row.app_service_sku)|$($Row.pool_dtu_max)|$($Row.seeder_preset)|$seeder"
+    "$($Row.app_service_sku)|$($Row.pool_dtu_max)|$($Row.seeder_preset)|$seeder|$(Get-ProcessorKey $Row)"
 }
 
 # The processor a row's site ran on, as "<arch> Family <n> Model <n>" (the
@@ -145,28 +145,27 @@ function Get-SetupKey {
 # hands one SKU different processors from build to build (Starter moved from an
 # Intel Family 6 Model 85 to an AMD Family 25 Model 1 between 26-11-2026 and
 # 27-11-2026), and both CPU and response times follow the processor.
+#
+# Part of Get-SetupKey, compared strictly: '' is a value of its own. Only the
+# Heartbeat scenario records the processor (from 27-11-2026), so Default and
+# DeliveryApi rows are all '' and keep matching each other, while a Heartbeat
+# run on a known processor never shares a median or baseline with one whose
+# processor is unknown. "Unknown matches anything" was tried first and is not
+# transitive: an unknown newest run pulled Intel and AMD runs into one median.
+# The Heartbeat logs 'unknown' when Windows gives no processor name.
 function Get-ProcessorKey {
     param([Parameter(Mandatory)] $Row)
-    $p = [string]$Row.processor
+    $p = ([string]$Row.processor).Trim()
+    if ($p -eq 'unknown') { return '' }
     if ($p -match '^(.*?Family \d+ Model \d+)') { return $Matches[1] }
-    $p.Trim()
-}
-
-# Whether two rows may share a median or a baseline as far as the processor
-# goes. Not part of Get-SetupKey because it is only known for some rows (the
-# Heartbeat scenario's start-up line records it; other scenarios and runs from
-# before 27-11-2026 do not): unknown on either side matches, two known
-# processors must be the same family and model.
-function Test-SameProcessor {
-    param([Parameter(Mandatory)] $A, [Parameter(Mandatory)] $B)
-    $a = Get-ProcessorKey $A; $b = Get-ProcessorKey $B
-    (-not $a) -or (-not $b) -or ($a -eq $b)
+    $p
 }
 
 function Format-SetupKey([string] $SetupKey) {
     $p = $SetupKey -split '\|'
     $seeder = if ($p.Count -gt 3 -and $p[3]) { "seeder $($p[3])" } else { 'seeder build not recorded' }
-    "SKU $($p[0]), $($p[1]) DTU, preset $($p[2]), $seeder"
+    $cpu = if ($p.Count -gt 4 -and $p[4]) { ", processor $($p[4])" } else { '' }
+    "SKU $($p[0]), $($p[1]) DTU, preset $($p[2]), $seeder$cpu"
 }
 
 # The full "same conditions" key a median or a regression baseline groups by:
@@ -197,10 +196,9 @@ function Select-LikeForLikeRuns {
     # Load AND setup (Get-ComparisonKey): a run on an overridden SKU/DTU cap or
     # another seeder build drove the same load on different conditions, and
     # folding it in would move the median with nothing in the report to say so.
-    # The processor too, where both rows record it (Test-SameProcessor).
+    # The processor is part of the setup key (Get-ProcessorKey).
     $key  = Get-ComparisonKey $sorted[0]
-    $newest = $sorted[0]
-    $same = @($sorted | Where-Object { (Get-ComparisonKey $_) -eq $key -and (Test-SameProcessor $_ $newest) })
+    $same = @($sorted | Where-Object { (Get-ComparisonKey $_) -eq $key })
     if ($First -gt 0) { $same = @($same | Select-Object -First $First) }
     $same
 }
@@ -272,7 +270,13 @@ function Get-HistoryCells {
         [string[]]$OnlyRunIds,
         [Nullable[datetime]]$Since,
         # Runs known to be invalid, dropped entirely (same placement as above).
-        [string[]]$ExcludeRunIds
+        [string[]]$ExcludeRunIds,
+
+        # Keep -RunId's own 'partial_engines' rows (some engine files could not
+        # be read, the rest were). check-regression.ps1 grades them rather than
+        # treating the tier as one that published nothing; every other run's
+        # partial rows stay out, so they never become anyone's baseline.
+        [switch]$KeepPartialCandidate
     )
     $OnlyRunIds    = @($OnlyRunIds    | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim().TrimStart('#') } | Where-Object { $_ })
     $ExcludeRunIds = @($ExcludeRunIds | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim().TrimStart('#') } | Where-Object { $_ })
@@ -336,7 +340,8 @@ function Get-HistoryCells {
             # population the dashboard shows: warm, ok rows. Without this the
             # regression baseline mixes cold-start (JIT-inflated) and failed runs
             # into the median and disagrees with the dashboard.
-            if ($row.parse_status -and $row.parse_status -ne 'ok') { continue }
+            $partialCandidate = $KeepPartialCandidate -and $RunId -and $row.parse_status -eq 'partial_engines' -and [string]$row.run_id -eq $RunId
+            if ($row.parse_status -and $row.parse_status -ne 'ok' -and -not $partialCandidate) { continue }
             if ($row.cold_start -eq $true) { continue }
             # Pre-TC-discrimination historical rows (old majors, before backoffice
             # publish was fixed to keep only Transaction Controller labels) carry a

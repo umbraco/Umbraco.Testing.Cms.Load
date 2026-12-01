@@ -405,7 +405,10 @@ function Add-SetupMismatchWarning {
     $fields = @(
         @{ Label = 'app SKU';       Field = 'app_service_sku' },
         @{ Label = 'DTU cap';       Field = 'pool_dtu_max' },
-        @{ Label = 'seeder preset'; Field = 'seeder_preset' }
+        @{ Label = 'seeder preset'; Field = 'seeder_preset' },
+        # Recorded by Heartbeat runs only; a different processor moves CPU
+        # and response times on its own.
+        @{ Label = 'processor';     Field = 'processor' }
     )
     if ($PresetOnly) { $fields = @($fields | Where-Object { $_.Field -eq 'seeder_preset' }) }
     $differs = @()
