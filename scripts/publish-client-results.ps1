@@ -143,13 +143,17 @@ if (-not (Test-Path $ResultsDir)) {
 
 # The seeder build this run installed, from the same map the install script
 # read at provision time (as publish-load-test-results.ps1 does). Best-effort:
-# a missing map leaves it empty rather than losing the run's rows.
-$seederPackageVersion = ''
+# a missing map records 'unknown' rather than losing the run's rows - not
+# empty, which reads as a row from before the column existed and is matched to
+# that major's old seeder build ($LegacySeederBuilds in _history-helpers.ps1).
+$seederPackageVersion = 'unknown'
 try {
     $seederMap = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'seeder-versions.json') -Raw | ConvertFrom-Json -AsHashtable
-    $seederPackageVersion = [string]$seederMap[($UmbracoVersion -split '\.')[0]]
+    $mapped = [string]$seederMap[($UmbracoVersion -split '\.')[0]]
+    if ($mapped) { $seederPackageVersion = $mapped }
+    else { Write-Warning "seeder-versions.json has no entry for Umbraco $UmbracoVersion; seeder_package_version will be 'unknown'." }
 } catch {
-    Write-Warning "Couldn't read the seeder build from seeder-versions.json: $($_.Exception.Message). seeder_package_version will be empty."
+    Write-Warning "Couldn't read the seeder build from seeder-versions.json: $($_.Exception.Message). seeder_package_version will be 'unknown'."
 }
 
 $rows = Build-ClientRows -SeederPackageVersion $seederPackageVersion -ResultsDir $ResultsDir -UmbracoVersion $UmbracoVersion -Tier $Tier `

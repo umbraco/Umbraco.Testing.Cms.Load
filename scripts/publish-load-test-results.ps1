@@ -148,15 +148,20 @@ $RunStartedAt = ConvertTo-IsoUtc $RunStartedAt
 
 # The seeder build this run installed: the same map, from the same commit, that
 # install-umbraco-cms-on-appservice.ps1 read at provision time. Best-effort - a
-# missing or unreadable map leaves it null rather than losing the run's rows.
-$seederPackageVersion = $null
+# missing or unreadable map records 'unknown' rather than losing the run's rows.
+# Not empty: an empty value reads as a row from before the column existed and
+# is matched to that major's old seeder build ($LegacySeederBuilds in
+# _history-helpers.ps1), which would compare this run with runs on other content.
+$seederPackageVersion = 'unknown'
 try {
     $seederMap = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'seeder-versions.json') -Raw | ConvertFrom-Json -AsHashtable
     # Plain split, not Get-UmbracoMajor: that one ends the script on a bad
     # version string, and this lookup must never cost the run its rows.
-    $seederPackageVersion = $seederMap[($UmbracoVersion -split '\.')[0]]
+    $mapped = [string]$seederMap[($UmbracoVersion -split '\.')[0]]
+    if ($mapped) { $seederPackageVersion = $mapped }
+    else { Write-Warning "seeder-versions.json has no entry for Umbraco $UmbracoVersion; seeder_package_version will be 'unknown'." }
 } catch {
-    Write-Warning "Couldn't read the seeder build from seeder-versions.json: $($_.Exception.Message). seeder_package_version will be empty."
+    Write-Warning "Couldn't read the seeder build from seeder-versions.json: $($_.Exception.Message). seeder_package_version will be 'unknown'."
 }
 
 # The processor the site ran on, from the Heartbeat's start-up line in the

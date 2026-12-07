@@ -117,6 +117,7 @@ Assert-Equal '2026-11-22 09:00 Utc' ((ConvertTo-SinceUtc ([datetime]'2026-11-22T
 Assert-Equal (Get-SetupKey (New-LegacyRow '18.3.2' '18.0.0-beta.1')) (Get-SetupKey (New-LegacyRow '18.3.2' '')) "an 18.x row with no seeder build matches the build 18 used when the column was added"
 Assert-Equal $false ((Get-SetupKey (New-LegacyRow '18.3.2' '18.0.0-beta.2')) -eq (Get-SetupKey (New-LegacyRow '18.3.2' ''))) "...and does not match a later seeder build"
 Assert-Equal 'SKU P0v3, 20 DTU, preset Medium, seeder build not recorded' (Format-SetupKey (Get-SetupKey (New-LegacyRow '19.0.0-rc1' ''))) "a major with no legacy mapping keeps its own bucket"
+Assert-Equal $false ((Get-SetupKey (New-LegacyRow '13.13.1' 'unknown')) -eq (Get-SetupKey (New-LegacyRow '13.13.1' ''))) "a run whose seeder build could not be read is not taken for an old-build run"
 
 # The processor: part of the setup key, '' (not recorded) is a value of its own.
 function New-CpuRow($Id, $Processor) { $r = New-SetupRow $Id; $r | Add-Member processor $Processor; $r }
