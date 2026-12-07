@@ -20,6 +20,18 @@ $script:UmbracoPackageFlatContainerUrls = @(
     'https://www.myget.org/F/umbraconightly/api/v3/flatcontainer'
 )
 
+# The feeds the install script restores $Version from: every feed for a
+# prerelease (a '-' in the version), nuget.org only for a stable version -
+# install-umbraco-cms-on-appservice.ps1 adds the MyGet feeds for prereleases
+# only. The prerelease feed also carries stable builds before they reach
+# nuget.org (18.3.3 on 07-12-2026), so checking a stable version against it
+# would pass a version the install cannot restore.
+function Get-UmbracoPackageFeedUrls {
+    param([Parameter(Mandatory)] [string]$Version)
+    if ($Version -match '-') { return $script:UmbracoPackageFlatContainerUrls }
+    @($script:UmbracoPackageFlatContainerUrls[0])
+}
+
 # True when $Version is a published version of $PackageId on any of the feeds
 # (flat-container index: immediately consistent, unlike search). $PackageId is
 # lowercased because the API requires it. A 404 (package id unknown on that

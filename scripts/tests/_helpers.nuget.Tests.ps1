@@ -37,6 +37,15 @@ Describe 'Test-NuGetPackageVersionExists' {
         $result | Should -BeTrue
         $w | Should -Not -BeNullOrEmpty
     }
+    It 'checks a stable version against nuget.org only, like the install' {
+        $feeds = @(Get-UmbracoPackageFeedUrls -Version '18.3.3')
+        $feeds.Count | Should -Be 1
+        $feeds[0] | Should -BeLike 'https://api.nuget.org/*'
+    }
+    It 'checks a prerelease against every feed' {
+        @(Get-UmbracoPackageFeedUrls -Version '18.2.0--rc.preview.84.g7df92f1').Count | Should -Be 3
+        @(Get-UmbracoPackageFeedUrls -Version '19.0.0-rc2').Count | Should -Be 3
+    }
     It 'throws only when every feed is unreachable' {
         Mock Invoke-RestMethod { throw [System.Net.Http.HttpRequestException]::new('no such host') }
         { Test-NuGetPackageVersionExists -PackageId 'Pkg' -Version '1.0.0' -FlatContainerUrls @('https://feed1', 'https://feed2') 3>$null } | Should -Throw '*could not be checked*'

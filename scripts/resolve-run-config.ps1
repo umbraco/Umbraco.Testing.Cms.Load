@@ -196,10 +196,14 @@ foreach ($version in $versions) {
     # or not-yet-published version (a queued RC that hasn't hit any feed yet) would
     # otherwise fail 10+ minutes into deploy_umbraco, after a full App Service + SQL
     # DB were already stood up. Same "fail here costs nothing" rationale as below.
-    # Checked against every feed the install restores from, so nightly tags pass.
+    # Checked against the feeds the install restores this version from
+    # (Get-UmbracoPackageFeedUrls): every feed for a prerelease, so nightly tags
+    # pass; nuget.org only for a stable version.
     if (-not $SkipNuGetCheck) {
-        if (-not (Test-NuGetPackageVersionExists -PackageId 'Umbraco.Templates' -Version $version)) {
-            Write-PipelineError "Umbraco.Templates $version was not found on nuget.org or the Umbraco prerelease/nightly MyGet feeds (checked $($UmbracoPackageFlatContainerUrls -join ', '); a feed warned about as unreachable above was skipped). Verify the version string and that it's actually published before queuing - this pipeline provisions a full App Service + SQL DB before install-umbraco-cms-on-appservice.ps1 would otherwise discover this."
+        $feeds = Get-UmbracoPackageFeedUrls -Version $version
+        if (-not (Test-NuGetPackageVersionExists -PackageId 'Umbraco.Templates' -Version $version -FlatContainerUrls $feeds)) {
+            $where = if ($feeds.Count -gt 1) { 'nuget.org or the Umbraco prerelease/nightly MyGet feeds' } else { 'nuget.org (a stable version is installed from nuget.org only, so one that is on the MyGet feeds but not released yet fails here)' }
+            Write-PipelineError "Umbraco.Templates $version was not found on $where (checked $($feeds -join ', '); a feed warned about as unreachable above was skipped). Verify the version string and that it's actually published before queuing - this pipeline provisions a full App Service + SQL DB before install-umbraco-cms-on-appservice.ps1 would otherwise discover this."
         }
     }
 
