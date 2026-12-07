@@ -720,7 +720,7 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
-        _thread = new Thread(Run) { IsBackground = true, Name = "loadtest-heartbeat" };
+        _thread = new Thread(RunGuarded) { IsBackground = true, Name = "loadtest-heartbeat" };
         _thread.Start();
         try
         {
@@ -952,6 +952,29 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
 
         GC.KeepAlive(checksum);
         return best;
+    }
+
+    // A diagnostic must never take the site down. Run() is on a thread of its
+    // own, where an exception nobody catches ends the process: the site would
+    // restart in a loop and the run would read as the CMS being unstable. Log
+    // it and stop beating instead - the beats missing from the log show it.
+    private void RunGuarded()
+    {
+        try
+        {
+            Run();
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                _logger.LogError(ex, "LoadTestHeartbeat stopped: an exception escaped the heartbeat loop. The site keeps running without beats and cost lines.");
+            }
+            catch (Exception)
+            {
+                // The logger is gone too (host shutting down). Nothing left to do.
+            }
+        }
     }
 
     private void Run()
