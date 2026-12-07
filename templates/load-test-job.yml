@@ -262,11 +262,14 @@ steps:
               exit 1
           }
 
-          # The seeder runs again on every app start: it skips what is already
-          # there, then rebuilds every document URL and reloads the published
-          # cache (2-3 s on a Medium site, longer on larger ones). Priming
-          # before that has finished warms a cache that is then thrown away,
-          # and whether it had finished used to depend on timing. Wait for it.
+          # The seeder runs again on every app start and skips what is already
+          # there. Builds without the rebuild-only-after-seeding change (18's
+          # 18.0.0-beta.1 today) then rebuild every document URL and reload the
+          # published cache (2-3 s on a Medium site, longer on larger ones);
+          # priming before that has finished warms a cache that is then thrown
+          # away. Later builds (13.0.0-beta.5+, 17.0.0-beta.3, 19.0.0-beta.4)
+          # skip the rebuild when nothing was seeded, but their start-up pass
+          # still reads the database. Wait for it either way.
           $seederStatusUrl = "$base/umbraco/api/seederstatus/status"
           $seederDeadline = (Get-Date).AddMinutes(5)
           $seederState = ''
