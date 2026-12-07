@@ -53,6 +53,18 @@ param (
     # to recent state — old runs from a different code era shouldn't anchor today).
     [int]$BaselineWindow = 5,
 
+    # Smallest latency change, in ms, that can count as a regression or an
+    # improvement. Latencies are whole milliseconds, so 6 ms -> 7 ms is +17%
+    # and means nothing. The change must be MORE than this and more than the
+    # baseline runs' own spread (Get-RobustSpread, which one outlier run
+    # cannot inflate).
+    [double]$MinLatencyDeltaMs = 1,
+
+    # Fewest failed requests, above what the baseline rate predicts for the
+    # candidate's request count, that can count as an error-rate regression.
+    # One failure in 150 requests is +0.67pp.
+    [double]$MinExcessFailures = 2,
+
     # Set the switch to render the report without failing the script even when
     # regressions are found (useful for "show me what would break"). The default
     # behaviour is to fail on regression; using a [switch] avoids a footgun where
@@ -214,6 +226,8 @@ $candidateByCell = @{}
 # could not be read, so its numbers rest on the others. Graded (a slow run must
 # not pass because one file was unreadable) and named in the report.
 $partialCells = @()
+# Cells whose candidate run was cut short (Test-RunCutShort): graded, and said so.
+$cutShortCells = @()
 
 foreach ($cellKey in $cells.Keys) {
     $sorted = @($cells[$cellKey] |
@@ -270,9 +284,12 @@ foreach ($cellKey in $cells.Keys) {
     # not a regression of the code.
     $candKey       = Get-ComparisonKey $candidate
     $older         = @($sorted | Select-Object -Skip ($candIndex + 1))
+    # A run that was cut short is published as 'ok' with a warning; it is no
+    # baseline for a full run.
     $priorRuns     = @($older |
-        Where-Object { (Get-ComparisonKey $_) -eq $candKey } |
+        Where-Object { (Get-ComparisonKey $_) -eq $candKey -and -not (Test-RunCutShort $_) } |
         Select-Object -First $BaselineWindow)
+    if (Test-RunCutShort $candidate) { $cutShortCells += "$version / $tier / $samp" }
     $priorRunCount = $priorRuns.Count
 
     if ($priorRunCount -lt $MinBaselineRuns) {
@@ -286,8 +303,22 @@ foreach ($cellKey in $cells.Keys) {
         continue
     }
 
-    $basP95 = Get-Median (@($priorRuns | ForEach-Object { [double]$_.p95_ms }))
-    $basP99 = Get-Median (@($priorRuns | ForEach-Object { [double]$_.p99_ms }))
+    $priorP95 = @($priorRuns | ForEach-Object { [double]$_.p95_ms })
+    # p99 on a run with a whole-site pause mostly reflects the pause, which is
+    # not a property of the version (publish-load-test-results.ps1 counts them
+    # in stall_count). p99 is graded only against baseline runs without one,
+    # and only when $MinBaselineRuns of them remain - a p99 baseline of one run
+    # is no baseline. A candidate that had a pause is not graded on p99 either.
+    $priorCalm = @($priorRuns | Where-Object { [int](ConvertTo-IntOrNull $_.stall_count) -le 0 })
+    $p99HasBaseline = $priorCalm.Count -ge $MinBaselineRuns
+    $priorP99  = @($(if ($p99HasBaseline) { $priorCalm } else { $priorRuns }) | ForEach-Object { [double]$_.p99_ms })
+    $candStalls = [int](ConvertTo-IntOrNull $candidate.stall_count)
+    $p99Note =
+        if ($candStalls -gt 0)        { "not graded: $candStalls pause(s) in this run" }
+        elseif (-not $p99HasBaseline) { "not graded: only $($priorCalm.Count) of $priorRunCount baseline run(s) without a pause" }
+        else                          { '' }
+    $basP95 = Get-Median $priorP95
+    $basP99 = Get-Median $priorP99
     $basErr = Get-Median (@($priorRuns | ForEach-Object { [double]$_.error_rate }))
 
     $candP95 = [double]$candidate.p95_ms
@@ -313,15 +344,34 @@ foreach ($cellKey in $cells.Keys) {
         DeltaP95Pct   = [math]::Round($deltaP95Pct, 1)
         DeltaP99Pct   = [math]::Round($deltaP99Pct, 1)
         DeltaErrPP    = [math]::Round($deltaErrPP, 2)
+        P99Note       = $p99Note
     }
 
-    $isRegression = ($deltaP95Pct -gt $P95Threshold) -or
-                    ($deltaP99Pct -gt $P99Threshold) -or
-                    ($deltaErrPP  -gt $ErrorAbsoluteThreshold)
+    # Noise floor. A percentage alone fires on 1 ms and on one failed request:
+    # a latency change must also be more than $MinLatencyDeltaMs and more than
+    # the spread of the baseline runs themselves, and an error-rate change must
+    # amount to $MinExcessFailures requests. A row without request_count
+    # predates the column and is graded on the percentage alone.
+    $noiseP95 = [math]::Max($MinLatencyDeltaMs, (Get-RobustSpread $priorP95))
+    $noiseP99 = [math]::Max($MinLatencyDeltaMs, (Get-RobustSpread $priorP99))
+    # Failures above what the baseline rate predicts for this many requests.
+    # From the row's own failure_count when it has one: error_rate is rounded
+    # to four decimals, so 2 failures in 150 requests (0.0133) multiply back to
+    # 1.995. Without it, allow for that rounding.
+    $candRequests   = ConvertTo-DoubleOrNull $candidate.request_count
+    $candFailures   = ConvertTo-DoubleOrNull $candidate.failure_count
+    $excessFailures =
+        if ($null -eq $candRequests)     { [double]::PositiveInfinity }
+        elseif ($null -ne $candFailures) { $candFailures - $basErr * $candRequests }
+        else                             { ($candErr - $basErr + 0.00005) * $candRequests }
+
+    $isRegression = (($deltaP95Pct -gt $P95Threshold) -and (($candP95 - $basP95) -gt $noiseP95)) -or
+                    ((-not $p99Note) -and ($deltaP99Pct -gt $P99Threshold) -and (($candP99 - $basP99) -gt $noiseP99)) -or
+                    (($deltaErrPP -gt $ErrorAbsoluteThreshold) -and ($excessFailures -ge $MinExcessFailures))
 
     # An "improvement" is the mirror of a regression — significant negative delta on p95.
     # We don't try to be clever about p99 improvements (too noisy to call definitively).
-    $isImprovement = ($deltaP95Pct -lt -$P95Threshold)
+    $isImprovement = ($deltaP95Pct -lt -$P95Threshold) -and (($basP95 - $candP95) -gt $noiseP95)
 
     if     ($isRegression)  { $regressions  += $cellReport }
     elseif ($isImprovement) { $improvements += $cellReport }
@@ -352,7 +402,7 @@ if ($attemptedVersionTiers.Count -gt 0) {
 $out = New-Object System.Text.StringBuilder
 [void]$out.AppendLine("# Regression check - scenario: $Scenario$(if ($Major) { " (major $Major)" })")
 [void]$out.AppendLine()
-[void]$out.AppendLine("**Thresholds:** p95 +${P95Threshold}%, p99 +${P99Threshold}%, error_rate +${ErrorAbsoluteThreshold}pp absolute. Baseline window: last $BaselineWindow runs (min $MinBaselineRuns required).")
+[void]$out.AppendLine("**Thresholds:** p95 +${P95Threshold}%, p99 +${P99Threshold}%, error_rate +${ErrorAbsoluteThreshold}pp absolute. A latency change must also be more than ${MinLatencyDeltaMs} ms and more than the baseline runs' own spread; an error-rate change must amount to at least ${MinExcessFailures} failed requests. Baseline window: last $BaselineWindow runs (min $MinBaselineRuns required).")
 [void]$out.AppendLine()
 # Name the graded run - a report that doesn't say which run it judged is no use.
 if ($RunId) {
@@ -365,6 +415,11 @@ if ($RunId) {
 [void]$out.AppendLine()
 if ($partialCells.Count -gt 0) {
     [void]$out.AppendLine("> **Graded on part of the run:** some engine result files of this run could not be read (``parse_status = partial_engines``), so these cells rest on the engines that could: $($partialCells -join ', '). Their numbers come from fewer requests than usual; the run does not become a baseline for later runs.")
+    [void]$out.AppendLine()
+}
+
+if ($cutShortCells.Count -gt 0) {
+    [void]$out.AppendLine("> **Graded on a run that was cut short:** these cells' samples cover under 80% of the configured measured window, so their numbers are not those of a full run: $($cutShortCells -join ', '). The run is left out of later baselines.")
     [void]$out.AppendLine()
 }
 
@@ -381,9 +436,13 @@ function Add-CellTable {
         $cand = "$($c.CandidateP95) / $($c.CandidateP99) / $($c.CandidateErr)%"
         # PositiveInfinity (baseline 0, candidate positive) formats as a bogus
         # "8%" under the composite format string — render it as "new" instead.
-        $dp95 = if ([double]::IsInfinity($c.DeltaP95Pct)) { 'new' } else { "{0:+0.0;-0.0;0.0}%" -f $c.DeltaP95Pct }
-        $dp99 = if ([double]::IsInfinity($c.DeltaP99Pct)) { 'new' } else { "{0:+0.0;-0.0;0.0}%" -f $c.DeltaP99Pct }
-        $derr = "{0:+0.00;-0.00;0.00}pp" -f $c.DeltaErrPP
+        # Invariant culture: -f follows the machine's, and "+1,5%" beside the
+        # invariant numbers in the same row reads as two different things.
+        $inv  = [cultureinfo]::InvariantCulture
+        $dp95 = if ([double]::IsInfinity($c.DeltaP95Pct)) { 'new' } else { ([double]$c.DeltaP95Pct).ToString('+0.0;-0.0;0.0', $inv) + '%' }
+        $dp99 = if ([double]::IsInfinity($c.DeltaP99Pct)) { 'new' } else { ([double]$c.DeltaP99Pct).ToString('+0.0;-0.0;0.0', $inv) + '%' }
+        if ($c.P99Note) { $dp99 += " ($($c.P99Note))" }
+        $derr = ([double]$c.DeltaErrPP).ToString('+0.00;-0.00;0.00', $inv) + 'pp'
         [void]$sb.AppendLine("| $($c.Version) | $($c.Tier) | $($c.Sampler) | $bas | $cand | $dp95 | $dp99 | $derr |")
     }
     [void]$sb.AppendLine()
@@ -526,7 +585,13 @@ if ($regressions.Count -gt 0) {
     $exitOnRegression = -not $NoFailOnRegression
 } else {
     Write-Host ""
-    Write-Host "PASS - no regressions ($($stable.Count) stable, $($improvements.Count) improvements, $($insufficient.Count) cells skipped for insufficient baseline)."
+    # "PASS" only when something was graded: a run where every cell lacked a
+    # baseline was not checked, and must not read as one that was.
+    if ($stable.Count + $improvements.Count -gt 0) {
+        Write-Host "PASS - no regressions ($($stable.Count) stable, $($improvements.Count) improvements, $($insufficient.Count) cells skipped for insufficient baseline)."
+    } else {
+        Write-Host "NOT GRADED - nothing was checked: $($insufficient.Count) cells skipped for insufficient baseline, $($missing.Count) cells with no row from this run."
+    }
     $exitOnRegression = $false
 }
 

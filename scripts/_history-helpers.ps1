@@ -63,6 +63,34 @@ function Get-Median([double[]] $values) {
     return ($sorted[[int]($n / 2 - 1)] + $sorted[[int]($n / 2)]) / 2
 }
 
+# Spread of a handful of runs that one outlier cannot inflate: the median
+# distance from the median, scaled (x 1.4826) to read like a standard deviation
+# on well-behaved data. The regression check uses it as its noise floor. A
+# standard deviation would not do there: one run with a whole-site pause in a
+# baseline of five (100, 100, 100, 100, 600 ms) has a deviation of 200 ms, and
+# would hide every regression under 200 ms for as long as it stayed in the
+# window - while the median the candidate is compared with ignores that run.
+function Get-RobustSpread([double[]] $values) {
+    if ($values.Count -le 1) { return 0 }
+    $median = Get-Median $values
+    1.4826 * (Get-Median (@($values | ForEach-Object { [math]::Abs($_ - $median) })))
+}
+
+# True for a frontend run whose samples cover under 80% of the measured window
+# it was configured for (autoStop, an aborted engine). Same rule as the warning
+# in publish-load-test-results.ps1, which publishes such a run as 'ok': its
+# percentiles rest on part of the window, so it is no baseline for a full run.
+# Backoffice and ramp spans are not comparable to the configured duration (see
+# there), and a row without the two fields predates them - neither is judged.
+function Test-RunCutShort {
+    param([Parameter(Mandatory)] $Row)
+    if ($Row.jmeter_test_name -or $Row.load_profile -eq 'ramp') { return $false }
+    $span = ConvertTo-DoubleOrNull $Row.observed_span_seconds
+    $want = ConvertTo-DoubleOrNull $Row.duration_seconds
+    if ($null -eq $span -or $null -eq $want -or $want -le 0) { return $false }
+    $span -lt 0.8 * $want
+}
+
 # Population stddev (divides by N): we're describing the spread of the K runs
 # we have, not estimating a population from a sample. Bessel-corrected sample
 # stddev would over-inflate the visible spread when N is small (3-5 runs).
