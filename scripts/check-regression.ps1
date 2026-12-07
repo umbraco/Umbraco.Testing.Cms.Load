@@ -65,6 +65,36 @@ param (
     # One failure in 150 requests is +0.67pp.
     [double]$MinExcessFailures = 2,
 
+    # Whole-site pauses (stall_seconds: their total length in the run). A run
+    # whose pauses total at least this many seconds MORE than the worst
+    # baseline run is a regression in its own right: a lock-up can leave p95
+    # and the error rate untouched (p99 is not graded on such a run), and
+    # build 311217's 17.8.2 lock-up would otherwise have passed. Measured
+    # against the worst baseline run, so one infrastructure pause in the
+    # baseline raises the bar instead of the run being flagged for it.
+    [double]$MinPauseSeconds = 10,
+
+    # Requests per second, percent. Locust and JMeter here are closed-loop: a
+    # slow or stalled site is simply sent fewer requests, so a lock-up shows
+    # as a throughput drop even where the latency of what did complete looks
+    # normal. A drop of more than this, and more than the baseline runs' own
+    # spread, is a regression.
+    [double]$ThroughputThreshold = 10,
+
+    # Mean response size of the successful requests, percent, either way. With
+    # the seeder's fixed FakerSeed a version serves the same pages every run
+    # (17.8.2 Standard, builds 308328-311237: Home and Section identical,
+    # Page and Detail within 2%), so a change of more than this means the site
+    # served something else: an error or fallback page with a 200, or content
+    # the seeder did not create. Build 307879's Umbraco 13 served a 1172-byte
+    # homepage instead of 3508 and nothing noticed.
+    [double]$ResponseSizeThreshold = 10,
+
+    # A baseline run whose error rate was above this (a fraction) is left out
+    # of the baseline: a run that failed that much is not a reference for a
+    # healthy one, and a 60 s timeout is not a latency sample.
+    [double]$MaxBaselineErrorRate = 0.05,
+
     # Set the switch to render the report without failing the script even when
     # regressions are found (useful for "show me what would break"). The default
     # behaviour is to fail on regression; using a [switch] avoids a footgun where
@@ -287,7 +317,7 @@ foreach ($cellKey in $cells.Keys) {
     # A run that was cut short is published as 'ok' with a warning; it is no
     # baseline for a full run.
     $priorRuns     = @($older |
-        Where-Object { (Get-ComparisonKey $_) -eq $candKey -and -not (Test-RunCutShort $_) } |
+        Where-Object { (Get-ComparisonKey $_) -eq $candKey -and -not (Test-RunCutShort $_) -and [double](ConvertTo-DoubleOrNull $_.error_rate) -le $MaxBaselineErrorRate } |
         Select-Object -First $BaselineWindow)
     if (Test-RunCutShort $candidate) { $cutShortCells += "$version / $tier / $samp" }
     $priorRunCount = $priorRuns.Count
@@ -320,6 +350,26 @@ foreach ($cellKey in $cells.Keys) {
     $basP95 = Get-Median $priorP95
     $basP99 = Get-Median $priorP99
     $basErr = Get-Median (@($priorRuns | ForEach-Object { [double]$_.error_rate }))
+    # A row from before the pause columns counts as no pause.
+    $candPauseSec    = [double](ConvertTo-DoubleOrNull $candidate.stall_seconds)
+    $basPauseMaxSec  = [double](@($priorRuns | ForEach-Object { [double](ConvertTo-DoubleOrNull $_.stall_seconds) }) | Measure-Object -Maximum).Maximum
+    $pauseRegression = $candPauseSec -ge $MinPauseSeconds -and ($candPauseSec - $basPauseMaxSec) -ge $MinPauseSeconds
+
+    # Throughput and response size, graded only where the candidate and every
+    # baseline run have the field (rows from before it carry none).
+    $candRps = ConvertTo-DoubleOrNull $candidate.requests_per_sec
+    $priorRps = @($priorRuns | ForEach-Object { ConvertTo-DoubleOrNull $_.requests_per_sec } | Where-Object { $null -ne $_ })
+    $basRps = if ($null -ne $candRps -and $priorRps.Count -eq $priorRunCount) { Get-Median $priorRps } else { $null }
+    $deltaRpsPct = if ($basRps -gt 0) { ($candRps - $basRps) / $basRps * 100 } else { $null }
+    $throughputRegression = $null -ne $deltaRpsPct -and $deltaRpsPct -lt -$ThroughputThreshold -and
+                            ($basRps - $candRps) -gt (Get-RobustSpread $priorRps)
+
+    $candBytes = ConvertTo-DoubleOrNull $candidate.avg_bytes
+    $priorBytes = @($priorRuns | ForEach-Object { ConvertTo-DoubleOrNull $_.avg_bytes } | Where-Object { $null -ne $_ })
+    $basBytes = if ($null -ne $candBytes -and $priorBytes.Count -eq $priorRunCount) { Get-Median $priorBytes } else { $null }
+    $deltaBytesPct = if ($basBytes -gt 0) { ($candBytes - $basBytes) / $basBytes * 100 } else { $null }
+    $sizeRegression = $null -ne $deltaBytesPct -and [math]::Abs($deltaBytesPct) -gt $ResponseSizeThreshold -and
+                      [math]::Abs($candBytes - $basBytes) -gt (Get-RobustSpread $priorBytes)
 
     $candP95 = [double]$candidate.p95_ms
     $candP99 = [double]$candidate.p99_ms
@@ -345,6 +395,12 @@ foreach ($cellKey in $cells.Keys) {
         DeltaP99Pct   = [math]::Round($deltaP99Pct, 1)
         DeltaErrPP    = [math]::Round($deltaErrPP, 2)
         P99Note       = $p99Note
+        PauseSec      = [math]::Round($candPauseSec, 0)
+        BasePauseSec  = [math]::Round($basPauseMaxSec, 0)
+        PauseNote     = if ($pauseRegression) { 'pauses' } else { '' }
+        DeltaRpsPct   = $deltaRpsPct
+        DeltaBytesPct = $deltaBytesPct
+        Flags         = @($(if ($throughputRegression) { 'throughput' }), $(if ($sizeRegression) { 'response size' })) | Where-Object { $_ }
     }
 
     # Noise floor. A percentage alone fires on 1 ms and on one failed request:
@@ -367,7 +423,8 @@ foreach ($cellKey in $cells.Keys) {
 
     $isRegression = (($deltaP95Pct -gt $P95Threshold) -and (($candP95 - $basP95) -gt $noiseP95)) -or
                     ((-not $p99Note) -and ($deltaP99Pct -gt $P99Threshold) -and (($candP99 - $basP99) -gt $noiseP99)) -or
-                    (($deltaErrPP -gt $ErrorAbsoluteThreshold) -and ($excessFailures -ge $MinExcessFailures))
+                    (($deltaErrPP -gt $ErrorAbsoluteThreshold) -and ($excessFailures -ge $MinExcessFailures)) -or
+                    $pauseRegression -or $throughputRegression -or $sizeRegression
 
     # An "improvement" is the mirror of a regression — significant negative delta on p95.
     # We don't try to be clever about p99 improvements (too noisy to call definitively).
@@ -402,7 +459,7 @@ if ($attemptedVersionTiers.Count -gt 0) {
 $out = New-Object System.Text.StringBuilder
 [void]$out.AppendLine("# Regression check - scenario: $Scenario$(if ($Major) { " (major $Major)" })")
 [void]$out.AppendLine()
-[void]$out.AppendLine("**Thresholds:** p95 +${P95Threshold}%, p99 +${P99Threshold}%, error_rate +${ErrorAbsoluteThreshold}pp absolute. A latency change must also be more than ${MinLatencyDeltaMs} ms and more than the baseline runs' own spread; an error-rate change must amount to at least ${MinExcessFailures} failed requests. Baseline window: last $BaselineWindow runs (min $MinBaselineRuns required).")
+[void]$out.AppendLine("**Thresholds:** p95 +${P95Threshold}%, p99 +${P99Threshold}%, error_rate +${ErrorAbsoluteThreshold}pp absolute. A latency change must also be more than ${MinLatencyDeltaMs} ms and more than the baseline runs' own spread; an error-rate change must amount to at least ${MinExcessFailures} failed requests. Whole-site pauses totalling ${MinPauseSeconds} s or more beyond the worst baseline run are a regression, as are requests/s more than ${ThroughputThreshold}% down and a mean response size more than ${ResponseSizeThreshold}% off either way (each also beyond the baseline runs' spread). Baseline runs with an error rate above $($MaxBaselineErrorRate * 100)% are left out. Baseline window: last $BaselineWindow runs (min $MinBaselineRuns required).")
 [void]$out.AppendLine()
 # Name the graded run - a report that doesn't say which run it judged is no use.
 if ($RunId) {
@@ -428,8 +485,8 @@ function Add-CellTable {
     if ($rows.Count -eq 0) { return }
     [void]$sb.AppendLine("## $title")
     [void]$sb.AppendLine()
-    [void]$sb.AppendLine("| Version | Tier | Sampler | Baseline p95 / p99 / err (n) | Latest p95 / p99 / err | Delta p95 | Delta p99 | Delta err |")
-    [void]$sb.AppendLine("|---|---|---|---|---|---|---|---|")
+    [void]$sb.AppendLine("| Version | Tier | Sampler | Baseline p95 / p99 / err (n) | Latest p95 / p99 / err | Delta p95 | Delta p99 | Delta err | Pauses (s): latest / worst baseline | Delta req/s, response size |")
+    [void]$sb.AppendLine("|---|---|---|---|---|---|---|---|---|---|")
     $ordered = $rows | Sort-Object Sampler, Version, Tier
     foreach ($c in $ordered) {
         $bas  = "$($c.BaselineP95) / $($c.BaselineP99) / $($c.BaselineErr)% (n=$($c.PriorRunCount))"
@@ -443,7 +500,10 @@ function Add-CellTable {
         $dp99 = if ([double]::IsInfinity($c.DeltaP99Pct)) { 'new' } else { ([double]$c.DeltaP99Pct).ToString('+0.0;-0.0;0.0', $inv) + '%' }
         if ($c.P99Note) { $dp99 += " ($($c.P99Note))" }
         $derr = ([double]$c.DeltaErrPP).ToString('+0.00;-0.00;0.00', $inv) + 'pp'
-        [void]$sb.AppendLine("| $($c.Version) | $($c.Tier) | $($c.Sampler) | $bas | $cand | $dp95 | $dp99 | $derr |")
+        $pause = "$($c.PauseSec) / $($c.BasePauseSec)$(if ($c.PauseNote) { ' (whole-site pauses)' })"
+        $fmtPct = { param($v) if ($null -eq $v) { 'n/a' } else { ([double]$v).ToString('+0.0;-0.0;0.0', $inv) + '%' } }
+        $other = "$(& $fmtPct $c.DeltaRpsPct) / $(& $fmtPct $c.DeltaBytesPct)$(if ($c.Flags) { " ($($c.Flags -join ', '))" })"
+        [void]$sb.AppendLine("| $($c.Version) | $($c.Tier) | $($c.Sampler) | $bas | $cand | $dp95 | $dp99 | $derr | $pause | $other |")
     }
     [void]$sb.AppendLine()
 }

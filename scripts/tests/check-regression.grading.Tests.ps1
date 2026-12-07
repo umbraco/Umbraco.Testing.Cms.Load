@@ -132,6 +132,68 @@ Describe 'check-regression: grading against a baseline' {
         $r.Report | Should -Match 'not graded: 1 pause\(s\) in this run'
     }
 
+    It 'flags a run whose pauses go well beyond the baseline, even when p95 and errors are unchanged' {
+        # Build 311217: 17.8.2 locked up twice (211 s in total) at an unchanged p95.
+        Set-History (New-Baseline -Extra @{ stall_seconds = 0 }) (New-Row -RunId 500 -Day 22 -P99 60000 -Extra @{ stall_count = 2; stall_seconds = 211.2 })
+        $r = & $check (Join-Path $work 'lockup.md')
+        $r.ExitCode | Should -Be 1
+        $r.Report | Should -Match '\| 211 / 0 \(whole-site pauses\) \|'
+    }
+
+    It 'does not flag pauses no longer than the worst baseline run had' {
+        $baseline = @((New-Row -RunId 418 -Day 18 -Extra @{ stall_count = 1; stall_seconds = 25 }),
+                      (New-Row -RunId 419 -Day 19), (New-Row -RunId 420 -Day 20))
+        Set-History $baseline (New-Row -RunId 500 -Day 22 -Extra @{ stall_count = 1; stall_seconds = 30 })
+        $r = & $check (Join-Path $work 'infra-pause.md')
+        $r.ExitCode | Should -Be 0
+    }
+
+    It 'flags a throughput drop: a stalled site is sent fewer requests' {
+        Set-History (New-Baseline -Extra @{ requests_per_sec = 10.0 }) (New-Row -RunId 500 -Day 22 -Extra @{ requests_per_sec = 6.0 })
+        $r = & $check (Join-Path $work 'rps.md')
+        $r.ExitCode | Should -Be 1
+        $r.Report | Should -Match '-40\.0% / n/a \(throughput\)'
+    }
+
+    It 'does not flag a throughput change within the threshold' {
+        Set-History (New-Baseline -Extra @{ requests_per_sec = 10.0 }) (New-Row -RunId 500 -Day 22 -Extra @{ requests_per_sec = 9.5 })
+        (& $check (Join-Path $work 'rps-ok.md')).ExitCode | Should -Be 0
+    }
+
+    It 'flags a response size that changed: the site served something else' {
+        # Build 307879: Umbraco 13 served a 1172-byte homepage instead of 3508.
+        Set-History (New-Baseline -Extra @{ avg_bytes = 3508 }) (New-Row -RunId 500 -Day 22 -Extra @{ avg_bytes = 1172 })
+        $r = & $check (Join-Path $work 'size.md')
+        $r.ExitCode | Should -Be 1
+        $r.Report | Should -Match 'n/a / -66\.6% \(response size\)'
+    }
+
+    It 'does not flag the response size the same version varies by between runs' {
+        # 17.8.2 Page, builds 308328-311237: 8921 to 9033 bytes.
+        Set-History (New-Baseline -Extra @{ avg_bytes = 8921 }) (New-Row -RunId 500 -Day 22 -Extra @{ avg_bytes = 9033 })
+        (& $check (Join-Path $work 'size-ok.md')).ExitCode | Should -Be 0
+    }
+
+    It 'leaves a baseline run with a high error rate out of the baseline' {
+        $baseline = @((New-Row -RunId 418 -Day 18 -ErrorRate 0.3), (New-Row -RunId 419 -Day 19), (New-Row -RunId 420 -Day 20))
+        Set-History $baseline (New-Row -RunId 500 -Day 22 -P95 200)
+        $r = & $check (Join-Path $work 'errbase.md')
+        $r.ExitCode | Should -Be 0
+        $r.Log | Should -Match 'NOT GRADED'
+    }
+
+    It 'does not compare a run in another region with the West Europe baseline' {
+        Set-History (New-Baseline) (New-Row -RunId 500 -Day 22 -P95 200 -Extra @{ region = 'eastus' })
+        $r = & $check (Join-Path $work 'region.md')
+        $r.ExitCode | Should -Be 0
+        $r.Log | Should -Match 'NOT GRADED'
+    }
+
+    It 'reads a row without a region as West Europe' {
+        Set-History (New-Baseline) (New-Row -RunId 500 -Day 22 -P95 200 -Extra @{ region = 'westeurope' })
+        (& $check (Join-Path $work 'region-we.md')).ExitCode | Should -Be 1
+    }
+
     It 'takes baseline p99 from the runs without a pause' {
         # Two of five baseline runs paused. Their p99 must not hide a real +40% on the candidate.
         $baseline = @((New-Row -RunId 416 -Day 16 -P99 9000 -Extra @{ stall_count = 2 }),
