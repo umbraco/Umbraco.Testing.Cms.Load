@@ -114,6 +114,25 @@
 //              database.
 //   in_flight_at_start  other requests inside the app when this one arrived.
 //
+// Stall dump. With LoadTest:DumpOnStall true (this scenario's appsettings.json),
+// the first time a request has been inside the app for 30 s or more while 20
+// or more are in flight (the 6-20 s pauses this scenario studies stay below it;
+// the 17.8.2 lock-ups held requests for 50-200 s), the heartbeat asks the runtime, over its own
+// diagnostics channel (what dotnet-dump collect uses), for a minidump with
+// heap of this process: once per process, never again. The
+// process is frozen while the dump is written (167 s for 557 MB on a local test),
+// which only happens in a run that is already stalled. Lines:
+//   "LoadTestHeartbeat stall dump: starting ..." with what triggered it, and
+//   "LoadTestHeartbeat stall dump: finished exit_code=... ms=... mb=... path=..."
+// On App Service the file goes to %HOME%\LogFiles\loadtest-dumps, where the
+// pipeline's "Save Umbraco log" step picks it up into the build artifact
+// (dumps/). It is not copied to history storage: a dump holds the process's
+// memory, connection strings included. Read it on Windows with dotnet-dump:
+//   dotnet-dump analyze <file> -c "dumpasync --stats" -c "clrstack -all"
+// For the thread-pool lock-ups found on 07-12-2026 (Umbraco 17.8.2 and
+// unpublished domain content), dumpasync showed every stuck request waiting in
+// HybridCacheExtensions.TryGetValueAsync for the same content id.
+//
 // The SQL figures come from Microsoft.Data.SqlClient's diagnostic events,
 // which are only produced while something listens: this scenario's SQL calls
 // are a little more expensive than the Default scenario's.
@@ -696,6 +715,17 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
         return Self.TotalProcessorTime;
     }
 
+    // Stall dump (see the header): at most one per process.
+    private const int DumpOldestMs = 30000;
+    private const int DumpInFlight = 20;
+    private readonly bool _dumpOnStall;
+    private readonly string _dumpDirectory;
+    private bool _dumpTaken;
+    private Thread? _dumpThread;
+    private string? _dumpPath;
+    private long _dumpStartedAt;
+    private volatile string? _dumpOutcome;
+
     // Thread-pool probe state. _poolQueuedAt != 0 means a probe is still waiting.
     private long _poolQueuedAt;
     private long _poolLastDelayMs;
@@ -707,6 +737,13 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
         string shareDir = Path.Combine(environment.ContentRootPath, "umbraco", "Data", "TEMP");
         _sharePath = Path.Combine(shareDir, "loadtest-heartbeat.tmp");
         _localPath = Path.Combine(Path.GetTempPath(), "loadtest-heartbeat.tmp");
+        _dumpOnStall = string.Equals(configuration["LoadTest:DumpOnStall"], "true", StringComparison.OrdinalIgnoreCase);
+        // On App Service %HOME% is the persistent site storage that Kudu serves;
+        // anywhere else the dump goes next to the share probe's file.
+        string? home = Environment.GetEnvironmentVariable("HOME");
+        _dumpDirectory = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WEBSITE_SITE_NAME")) && !string.IsNullOrEmpty(home)
+            ? Path.Combine(home, "LogFiles", "loadtest-dumps")
+            : Path.Combine(shareDir, "loadtest-dumps");
         try
         {
             // Umbraco normally creates this folder; do not depend on it.
@@ -751,12 +788,15 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
         AppDomain.CurrentDomain.FirstChanceException += _exceptionHandler;
         ThreadPool.GetMinThreads(out int minWorkers, out int minIo);
         _logger.LogInformation(
-            "LoadTestHeartbeat started: {Bitness}-bit process, server GC {ServerGc}, {Cores} cores, processor {Processor}, pool minimum {MinWorkers} worker / {MinIo} IO threads, share path {SharePath}, local path {LocalPath}",
+            "LoadTestHeartbeat started: {Bitness}-bit process, server GC {ServerGc}, {Cores} cores, processor {Processor}, pool minimum {MinWorkers} worker / {MinIo} IO threads, share path {SharePath}, local path {LocalPath}, runtime {Runtime}, dump on stall {DumpOnStall} to {DumpDirectory}",
             Environment.Is64BitProcess ? 64 : 32, System.Runtime.GCSettings.IsServerGC, Environment.ProcessorCount,
             // The same plan size can sit on different hardware from one build to
             // the next, and time per request follows the processor. Recorded so
             // two runs can be told apart on it.
-            Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "unknown", minWorkers, minIo, _sharePath, _localPath);
+            Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER") ?? "unknown", minWorkers, minIo, _sharePath, _localPath,
+            // The exact runtime the worker ran, patch included: App Service
+            // picks the patch, not the build.
+            RuntimeInformation.FrameworkDescription, _dumpOnStall, _dumpDirectory);
         return Task.CompletedTask;
     }
 
@@ -958,6 +998,128 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
     // own, where an exception nobody catches ends the process: the site would
     // restart in a loop and the run would read as the CMS being unstable. Log
     // it and stop beating instead - the beats missing from the log show it.
+    // Asks for a dump of this process the first time requests look stuck (see
+    // the header), and logs how it ended on a later beat. Never throws.
+    private void DumpOnStall(long inFlight, long oldestMs, long poolPending)
+    {
+        try
+        {
+            if (_dumpThread is not null)
+            {
+                if (_dumpThread.IsAlive)
+                {
+                    return;
+                }
+
+                long ms = (long)Stopwatch.GetElapsedTime(_dumpStartedAt).TotalMilliseconds;
+                long mb = _dumpPath is not null && File.Exists(_dumpPath) ? new FileInfo(_dumpPath).Length / (1024 * 1024) : -1;
+                string outcome = _dumpOutcome ?? "unknown";
+                _logger.Log(
+                    outcome == "ok" && mb >= 0 ? LogLevel.Information : LogLevel.Warning,
+                    "LoadTestHeartbeat stall dump: finished outcome={Outcome} ms={Ms} mb={Mb} path={Path}",
+                    outcome, ms, mb, _dumpPath);
+                _dumpThread = null;
+                return;
+            }
+
+            if (!_dumpOnStall || _dumpTaken || oldestMs < DumpOldestMs || inFlight < DumpInFlight)
+            {
+                return;
+            }
+
+            _dumpTaken = true;
+            Directory.CreateDirectory(_dumpDirectory);
+            string path = Path.Combine(_dumpDirectory, $"stall-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Environment.ProcessId}.dmp");
+            _dumpPath = path;
+            _logger.LogWarning(
+                "LoadTestHeartbeat stall dump: starting in_flight={InFlight} oldest_ms={OldestMs} pool_pending={PoolPending} path={Path}",
+                inFlight, oldestMs, poolPending, path);
+            _dumpStartedAt = Stopwatch.GetTimestamp();
+            // Its own thread: the request blocks until the dump is written, and
+            // the beats must go on (they log the outcome).
+            _dumpThread = new Thread(() => _dumpOutcome = RequestDump(path)) { IsBackground = true, Name = "loadtest-stall-dump" };
+            _dumpThread.Start();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "LoadTestHeartbeat stall dump: failed");
+            _dumpThread = null;
+        }
+    }
+
+    // One "write a dump" request to this process's diagnostics IPC server
+    // (dotnet-diagnostic-<pid>), as Microsoft.Diagnostics.NETCore.Client's
+    // WriteDump sends it, without taking a dependency on that package:
+    //   header: magic "DOTNET_IPC_V1\0", uint16 total size, uint8 command set
+    //           (1 = dump), uint8 command (1 = generate core dump), uint16 0
+    //   payload: dump path (uint32 length in UTF-16 units including the
+    //           terminating null, then the characters), uint32 dump type
+    //           (2 = with heap), uint32 diagnostics logging (0)
+    // The reply is a header with command 0 (OK) or 0xFF (error) and a uint32
+    // HRESULT. Returns "ok" or a short reason. Windows only: on Linux the
+    // server is a Unix socket, which this site never needs.
+    private static string RequestDump(string path)
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return "not Windows";
+            }
+
+            var payload = new MemoryStream();
+            using (var w = new BinaryWriter(payload, System.Text.Encoding.Unicode, leaveOpen: true))
+            {
+                w.Write((uint)(path.Length + 1));
+                w.Write(System.Text.Encoding.Unicode.GetBytes(path + "\0"));
+                w.Write((uint)2);
+                w.Write((uint)0);
+            }
+
+            byte[] magic = System.Text.Encoding.ASCII.GetBytes("DOTNET_IPC_V1\0");
+            var message = new MemoryStream();
+            using (var w = new BinaryWriter(message, System.Text.Encoding.ASCII, leaveOpen: true))
+            {
+                w.Write(magic);
+                w.Write((ushort)(magic.Length + 6 + payload.Length));
+                w.Write((byte)1);
+                w.Write((byte)1);
+                w.Write((ushort)0);
+                w.Write(payload.ToArray());
+            }
+
+            using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", $"dotnet-diagnostic-{Environment.ProcessId}", System.IO.Pipes.PipeDirection.InOut);
+            pipe.Connect(5000);
+            pipe.Write(message.ToArray());
+            pipe.Flush();
+
+            byte[] reply = new byte[magic.Length + 6 + 4];
+            int read = 0;
+            while (read < reply.Length)
+            {
+                int n = pipe.Read(reply, read, reply.Length - read);
+                if (n == 0)
+                {
+                    break;
+                }
+
+                read += n;
+            }
+
+            if (read < magic.Length + 6)
+            {
+                return $"short reply ({read} bytes)";
+            }
+
+            byte command = reply[magic.Length + 3];
+            uint hresult = read >= reply.Length ? BitConverter.ToUInt32(reply, magic.Length + 6) : 0;
+            return command == 0 && hresult == 0 ? "ok" : $"error command={command} hresult=0x{hresult:X8}";
+        }
+        catch (Exception ex)
+        {
+            return $"{ex.GetType().Name}: {ex.Message}";
+        }
+    }
     private void RunGuarded()
     {
         try
@@ -1128,6 +1290,8 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
                     "LoadTestHeartbeat slow request: ended_utc={EndedUtc} ms={Ms} method={Method} path={Path} status={Status} in_flight_at_start={InFlightAtStart} sql_n={SqlCommands} sql_ms={SqlMs} commit_ms={CommitMs} open_ms={OpenMs}",
                     request.EndedUtc.ToString("HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture), request.Ms, request.Method, request.Path, request.Status, request.InFlightAtStart, request.SqlCommands, request.SqlMs, request.CommitMs, request.OpenMs);
             }
+
+            DumpOnStall(inFlight, oldestMs, poolPending);
 
             if (slowDropped > 0)
             {

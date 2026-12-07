@@ -167,6 +167,20 @@ if (Test-Path -LiteralPath $buildDirName) {
     Remove-Item -Recurse -Force -LiteralPath $buildDirName
 }
 
+# ProductVersion of a DLL ("<version>+<commit>"), or $null when it is missing
+# or unreadable. Never throws: it only feeds a recorded field.
+function Get-ProductVersion([string]$Path) {
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            $v = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath $Path).Path).ProductVersion
+            if ($v) { return $v }
+        }
+    } catch { }
+    return $null
+}
+
+$script:buildInfo = $null
+
 try {
     New-Item -ItemType Directory -Path $buildDirName -Force | Out-Null
     Set-Location -LiteralPath $buildDirName
@@ -294,6 +308,17 @@ try {
     Write-Host "Publishing application..."
     dotnet publish $pathToApp -c Release -o $pathToApp/publish
 
+    # The exact builds that were deployed, with their commits, as the DLLs
+    # carry them (e.g. "17.8.2+6085291"). The version string alone does not
+    # say which nightly or which SDK built the site; these go into the result
+    # file below and from there onto every published row.
+    $script:buildInfo = [ordered]@{
+        umbraco_build = Get-ProductVersion "$pathToApp/publish/Umbraco.Core.dll"
+        seeder_build  = Get-ProductVersion "$pathToApp/publish/Umbraco.Cms.TestDataSeeder.dll"
+        sdk_version   = [string](dotnet --version)
+    }
+    Write-Host "Built: Umbraco $($script:buildInfo.umbraco_build), seeder $($script:buildInfo.seeder_build), SDK $($script:buildInfo.sdk_version)"
+
     Write-Host "Creating deployment package..."
     Compress-Archive -Path $pathToApp/publish/* -DestinationPath $pathToApp/publish.zip -Force
 
@@ -346,6 +371,9 @@ function Write-SeederResult {
         duration_seconds = $DurationSeconds
     }
     if ($Reason) { $payload.reason = $Reason }
+    if ($script:buildInfo) {
+        foreach ($key in $script:buildInfo.Keys) { $payload[$key] = $script:buildInfo[$key] }
+    }
     $dir = Split-Path -Parent $SeederResultPath
     if ($dir -and -not (Test-Path $dir)) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null

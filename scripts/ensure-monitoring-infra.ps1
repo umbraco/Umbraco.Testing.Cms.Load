@@ -113,6 +113,13 @@ $columns = @(
     @{ name = "excluded_seconds";                       type = "int"      }
     @{ name = "load_profile";                           type = "string"   }
     @{ name = "seeder_status";                          type = "string"   }
+    # The exact builds deployed ("17.8.2+6085291") and the SDK that built the
+    # site, from the install script. Null before this field existed.
+    @{ name = "umbraco_build";                          type = "string"   }
+    @{ name = "seeder_build";                           type = "string"   }
+    @{ name = "sdk_version";                            type = "string"   }
+    # Region of the site ("westeurope"), from its App Service plan.
+    @{ name = "region";                                 type = "string"   }
     # Per sampler: mean response size of the successful requests.
     @{ name = "avg_bytes";                              type = "real"     }
     @{ name = "infra_tier";                             type = "string"   }

@@ -72,6 +72,13 @@ param(
     # ...), from the same result the duration comes from. Blank when unknown.
     [string]$SeederStatus = "",
 
+    # The exact builds deployed, as the DLLs carry them ("17.8.2+6085291"),
+    # and the SDK that built the site. From the install script's result file.
+    # Blank when unknown.
+    [string]$UmbracoBuild = "",
+    [string]$SeederBuild = "",
+    [string]$SdkVersion = "",
+
     # JMeter test plan stem (e.g. 'ViewHomePage', 'MemberLogin'). Empty for
     # frontend (Locust) runs and the single-.jmx legacy backoffice path. When
     # set, the publish step (a) suffixes the blob path with the .jmx stem so
@@ -171,6 +178,16 @@ try {
 # to another worker the file sorting last by name can be the older machine's.
 # Null for other scenarios, whose sites do not log it. Best-effort, like the
 # seeder build above.
+# The region the site ran in, from its App Service plan. Best-effort: null
+# when it cannot be read (Get-RegionKey then assumes West Europe).
+$region = $null
+try {
+    $location = az resource show --ids $AppServicePlanResourceId --query location -o tsv 2>$null
+    if ($LASTEXITCODE -eq 0 -and $location) { $region = ([string]$location).Trim() }
+} catch {
+    $region = $null
+}
+
 $processor = $null
 try {
     $logDir = Join-Path $ResultsDir 'umbraco-logs'
@@ -205,9 +222,15 @@ $metadata = [ordered]@{
     seeder_preset    = $SeederPreset
     seeder_package_version = $seederPackageVersion
     processor        = $processor
+    region           = $region
     # Null when unknown. Anything but 'Completed' means the site may not hold
     # the content the seeded_* counts and the preset suggest.
     seeder_status    = if ([string]::IsNullOrWhiteSpace($SeederStatus)) { $null } else { $SeederStatus }
+    # umbraco_version is what was asked for; these are what was deployed. A
+    # nightly or a re-tagged release can only be told apart by them.
+    umbraco_build    = if ([string]::IsNullOrWhiteSpace($UmbracoBuild)) { $null } else { $UmbracoBuild }
+    seeder_build     = if ([string]::IsNullOrWhiteSpace($SeederBuild)) { $null } else { $SeederBuild }
+    sdk_version      = if ([string]::IsNullOrWhiteSpace($SdkVersion)) { $null } else { $SdkVersion }
     # The profile by name. users/spawn/duration identify the load, but two
     # profiles can share a duration, and readers should not have to infer it.
     load_profile     = if ([string]::IsNullOrWhiteSpace($LoadProfile)) { $null } else { $LoadProfile }
@@ -1009,6 +1032,10 @@ if ($resultsDirExists) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Get-ChildItem -Path $ResultsDir -Recurse -File -Filter 'report.zip' -ErrorAction SilentlyContinue |
         Remove-Item -Force -ErrorAction SilentlyContinue
+    #  - dumps/: a stall dump from the Heartbeat site. It holds the site's
+    #    memory, connection strings included, and is hundreds of MB; it stays
+    #    in the build artifact (published before this step) and expires with it.
+    Remove-Item -LiteralPath (Join-Path $ResultsDir 'dumps') -Recurse -Force -ErrorAction SilentlyContinue
 
     # Raw artifacts kept for analyses that need fields the summary doesn't surface.
     az storage blob upload-batch `

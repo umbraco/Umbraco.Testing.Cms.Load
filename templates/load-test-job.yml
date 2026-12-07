@@ -160,6 +160,23 @@ steps:
         Write-Host "##vso[task.setvariable variable=seederDurationSeconds]$seederDurationSeconds"
         $seederStatus = if ($null -ne $seeder -and $seeder.status) { [string]$seeder.status } else { '' }
         Write-Host "##vso[task.setvariable variable=seederStatus]$seederStatus"
+        # The exact builds the install script deployed (see Get-ProductVersion
+        # there). Blank for a result file written before the build finished.
+        foreach ($field in @(@('umbraco_build', 'umbracoBuild'), @('seeder_build', 'seederBuild'), @('sdk_version', 'sdkVersion'))) {
+            $value = if ($null -ne $seeder -and $seeder.($field[0])) { [string]$seeder.($field[0]) } else { '' }
+            Write-Host "##vso[task.setvariable variable=$($field[1])]$value"
+        }
+        if ($null -ne $seeder -and $seeder.umbraco_build) {
+            Write-Host "Deployed build for $testCaseId | Umbraco $($seeder.umbraco_build), seeder $($seeder.seeder_build), SDK $($seeder.sdk_version)"
+            # The deployed build must be the version asked for. The DLL says
+            # "17.10.0--rc.preview.205+f1e9100" for the requested
+            # "17.10.0--rc.preview.205.gf1e9100": the commit is compared apart.
+            $requested = "${{ parameters.umbracoVersion }}"
+            $deployed = ([string]$seeder.umbraco_build).Split('+')[0]
+            if ($requested -and ($requested -replace '\.g[0-9a-f]+$', '') -ne $deployed) {
+                Write-Host "##vso[task.logissue type=warning]$testCaseId asked for Umbraco $requested but the site was built with $($seeder.umbraco_build). The published rows carry both (umbraco_version, umbraco_build); do not read them as $requested."
+            }
+        }
         # Seeder inventory counts are filled in by the warm-up step. Initialised
         # empty here so the publish step gets a blank (-> null) rather than an
         # unexpanded macro when warm-up is skipped or its inventory probe fails.
@@ -675,6 +692,27 @@ steps:
                       Write-Host "Saved HTTP log $($file.name) ($($file.size) bytes)"
                   }
               }
+
+              # A dump the Heartbeat site wrote when its requests got stuck
+              # (LoadTestHeartbeat.cs, "Stall dump"). Into the build artifact
+              # only: publish-load-test-results.ps1 leaves dumps/ out of
+              # history storage, because a dump holds the site's memory,
+              # connection strings included. Most runs have none.
+              $dumpUrl = "https://$(appServiceName).scm.azurewebsites.net/api/vfs/LogFiles/loadtest-dumps/"
+              try {
+                  $dumpFiles = @((Invoke-RestMethod -Uri $dumpUrl -Headers $headers -TimeoutSec 60) | Where-Object { $_.name -like '*.dmp' })
+              } catch {
+                  $dumpFiles = @()
+              }
+              if ($dumpFiles.Count -gt 0) {
+                  $dumpTarget = Join-Path $resultsDir 'dumps'
+                  New-Item -ItemType Directory -Path $dumpTarget -Force | Out-Null
+                  foreach ($file in $dumpFiles) {
+                      Invoke-WebRequest -Uri ($dumpUrl + $file.name) -Headers $headers -TimeoutSec 1800 -OutFile (Join-Path $dumpTarget $file.name)
+                      Write-Host "Saved stall dump $($file.name) ($($file.size) bytes)"
+                  }
+                  Write-Host "##vso[task.logissue type=warning]The site's requests got stuck and it wrote $($dumpFiles.Count) dump(s): see dumps/ in this case's build artifact, and README 'Reading a stall dump'."
+              }
           } catch {
               Write-Host "##vso[task.logissue type=warning]Couldn't save the Umbraco log: $($_.Exception.Message)"
           }
@@ -740,6 +778,9 @@ steps:
           -SeededMediaImages "$(seededMediaImages)"
           -SeededMediaFiles "$(seededMediaFiles)"
           -SeederStatus "$(seederStatus)"
+          -UmbracoBuild "$(umbracoBuild)"
+          -SeederBuild "$(seederBuild)"
+          -SdkVersion "$(sdkVersion)"
           -LogAnalyticsDceUri "${{ parameters.logAnalyticsDceUri }}"
           -LogAnalyticsDcrImmutableId "${{ parameters.logAnalyticsDcrImmutableId }}"
           -LogAnalyticsStreamName "${{ parameters.logAnalyticsStreamName }}"
@@ -913,6 +954,9 @@ steps:
             -SeededMediaImages "$(seededMediaImages)"
             -SeededMediaFiles "$(seededMediaFiles)"
             -SeederStatus "$(seederStatus)"
+            -UmbracoBuild "$(umbracoBuild)"
+            -SeederBuild "$(seederBuild)"
+            -SdkVersion "$(sdkVersion)"
             -JmeterTestName "${{ jmxName }}"
             -LogAnalyticsDceUri "${{ parameters.logAnalyticsDceUri }}"
             -LogAnalyticsDcrImmutableId "${{ parameters.logAnalyticsDcrImmutableId }}"
@@ -974,6 +1018,9 @@ steps:
           -SeededMediaImages "$(seededMediaImages)"
           -SeededMediaFiles "$(seededMediaFiles)"
           -SeederStatus "$(seederStatus)"
+          -UmbracoBuild "$(umbracoBuild)"
+          -SeederBuild "$(seederBuild)"
+          -SdkVersion "$(sdkVersion)"
           -LogAnalyticsDceUri "${{ parameters.logAnalyticsDceUri }}"
           -LogAnalyticsDcrImmutableId "${{ parameters.logAnalyticsDcrImmutableId }}"
           -LogAnalyticsStreamName "${{ parameters.logAnalyticsStreamName }}"

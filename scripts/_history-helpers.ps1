@@ -165,7 +165,20 @@ function Get-SetupKey {
             if ($null -eq $started -or $started -lt $script:Legacy18OwnSeederFrom) { $seeder = $script:LegacySeederBuilds['17'] }
         }
     }
-    "$($Row.app_service_sku)|$($Row.pool_dtu_max)|$($Row.seeder_preset)|$seeder|$(Get-ProcessorKey $Row)"
+    "$($Row.app_service_sku)|$($Row.pool_dtu_max)|$($Row.seeder_preset)|$seeder|$(Get-ProcessorKey $Row)|$(Get-RegionKey $Row)"
+}
+
+# The Azure region the site ran in, as Azure names it ("westeurope"). The load
+# engines always run in the history Load Testing resource's region, so a site
+# elsewhere adds a long round trip to every request, and such runs must not
+# share a median or a baseline. Rows from before the region was recorded read
+# as "westeurope": on 07-12-2026 all 37 builds of the pipeline still listed in
+# Azure DevOps had run there (azureRegion 'West Europe', or the default, which
+# is West Europe). That is an assumption about older rows, not a record.
+function Get-RegionKey {
+    param([Parameter(Mandatory)] $Row)
+    $r = ([string]$Row.region).Trim().ToLowerInvariant() -replace '\s', ''
+    if ($r) { $r } else { 'westeurope' }
 }
 
 # The processor a row's site ran on, as "<arch> Family <n> Model <n>" (the
@@ -193,7 +206,9 @@ function Format-SetupKey([string] $SetupKey) {
     $p = $SetupKey -split '\|'
     $seeder = if ($p.Count -gt 3 -and $p[3]) { "seeder $($p[3])" } else { 'seeder build not recorded' }
     $cpu = if ($p.Count -gt 4 -and $p[4]) { ", processor $($p[4])" } else { '' }
-    "SKU $($p[0]), $($p[1]) DTU, preset $($p[2]), $seeder$cpu"
+    # Named only when it is not the region every run so far used.
+    $region = if ($p.Count -gt 5 -and $p[5] -and $p[5] -ne 'westeurope') { ", region $($p[5])" } else { '' }
+    "SKU $($p[0]), $($p[1]) DTU, preset $($p[2]), $seeder$cpu$region"
 }
 
 # The full "same conditions" key a median or a regression baseline groups by:
