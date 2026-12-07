@@ -261,7 +261,9 @@ function Get-HistoryCells {
         # Same bookkeeping one level down, for backoffice: "version__tier__plan"
         # for every row of -RunId that names a jmeter_test_name, placeholder
         # rows included. Lets a caller tell a plan that ran and published
-        # nothing from one that was never queued.
+        # nothing from one that was never queued. Metric rows name their plan
+        # too, so a plan in here may have published - check-regression.ps1
+        # also checks it graded nothing there.
         [ref]$AttemptedPlans,
 
         # Optional scope for "these runs exactly": only rows whose run_id is in

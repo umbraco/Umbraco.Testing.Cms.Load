@@ -468,31 +468,42 @@ if ($missing.Count -gt 0 -or $deadVersionTiers.Count -gt 0) {
         $cellsPerPlan[(Get-PlanName $parts[2])] = 1 + [int]$cellsPerPlan[(Get-PlanName $parts[2])]
     }
 
+    # "version__tier__plan" where this run has at least one graded cell. A plan
+    # counts as "ran and published nothing" on a version/tier only when it left
+    # a row there ($attemptedPlans - metric rows name their plan too, not only
+    # placeholders) AND none of its cells there has a candidate. One that
+    # published part of its cells is reported below with the absent samplers.
+    $plansWithCandidate = @{}
+    foreach ($k in $candidateByCell.Keys) {
+        $parts = $k -split '__', 3
+        $plansWithCandidate["$($parts[0])__$($parts[1])__$(Get-PlanName $parts[2])"] = $true
+    }
+
     foreach ($grp in ($liveMissing | Group-Object Plan | Sort-Object Name)) {
-        $total     = $cellsPerPlan[$grp.Name]
-        $wholePlan = ($grp.Count -ge $total)
-        # A plan this run left a row for (its placeholder, since no metric row
-        # made it) was queued and ran: absent cells there are a failure, not a
-        # plan trimmed from backofficePlans, however many of them are absent.
-        $failedOn = @($grp.Group | Where-Object { $attemptedPlans.ContainsKey("$($_.Version)__$($_.Tier)__$($grp.Name)") } |
-            ForEach-Object { "$($_.Version) / $($_.Tier)" } | Sort-Object -Unique)
-        if ($failedOn.Count -gt 0) {
+        $total = $cellsPerPlan[$grp.Name]
+        # A plan this run left a row for but graded nothing of (its placeholder,
+        # or rows that were all filtered) was queued and ran: absent cells there
+        # are a failure, not a plan trimmed from backofficePlans.
+        $isFailedOn = { param($c) $vtp = "$($c.Version)__$($c.Tier)__$($grp.Name)"; $attemptedPlans.ContainsKey($vtp) -and -not $plansWithCandidate.ContainsKey($vtp) }
+        $failedCells = @($grp.Group | Where-Object { & $isFailedOn $_ })
+        $restCells   = @($grp.Group | Where-Object { -not (& $isFailedOn $_) })
+        if ($failedCells.Count -gt 0) {
+            $failedOn = @($failedCells | ForEach-Object { "$($_.Version) / $($_.Tier)" } | Sort-Object -Unique)
             $missingPartialPlans += $grp.Name
-            foreach ($c in $grp.Group) {
-                if ($attemptedPlans.ContainsKey("$($c.Version)__$($c.Tier)__$($grp.Name)")) { $incompleteVersionTiers["$($c.Version)__$($c.Tier)"] = $true }
-            }
+            foreach ($c in $failedCells) { $incompleteVersionTiers["$($c.Version)__$($c.Tier)"] = $true }
             [void]$out.AppendLine("- **$($grp.Name)**: attempted on $($failedOn -join ', ') but published no metric rows there - the plan fast-failed or every row was filtered. Check its Load Test and publish steps.")
-            continue
+            if ($restCells.Count -eq 0) { continue }
         }
+        $wholePlan = ($failedCells.Count -eq 0 -and $restCells.Count -ge $total)
         if ($wholePlan -and -not $publishedNone) {
             [void]$out.AppendLine("- **$($grp.Name)**: all $total cell(s) absent - this plan didn't run (trimmed from ``backofficePlans``, or no .jmx for this major). Expected.")
             continue
         }
-        $missingPartialPlans += $grp.Name
-        foreach ($c in $grp.Group) { $incompleteVersionTiers["$($c.Version)__$($c.Tier)"] = $true }
-        $why = if ($wholePlan) { "all $total" } else { "$($grp.Count) of $total" }
+        if ($missingPartialPlans -notcontains $grp.Name) { $missingPartialPlans += $grp.Name }
+        foreach ($c in $restCells) { $incompleteVersionTiers["$($c.Version)__$($c.Tier)"] = $true }
+        $why = if ($wholePlan) { "all $total" } else { "$($restCells.Count) of $total" }
         [void]$out.AppendLine("- **$($grp.Name)**: $why cell(s) absent - this run didn't publish them. Check the publish step.")
-        foreach ($c in ($grp.Group | Sort-Object Sampler, Version, Tier)) {
+        foreach ($c in ($restCells | Sort-Object Sampler, Version, Tier)) {
             [void]$out.AppendLine("  - $($c.Version) / $($c.Tier) / $($c.Sampler)")
         }
     }
