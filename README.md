@@ -772,6 +772,10 @@ Defaults:
 | `-ErrorAbsoluteThreshold` | 0.5pp | Latest error_rate is more than 0.5 percentage points above baseline median |
 | `-MinLatencyDeltaMs` | 1 ms | A p95 or p99 change must also be more than this, and more than the spread of the baseline runs themselves (the median distance from their median, scaled to read like a standard deviation, so one outlier run does not widen it) — latencies are whole milliseconds, so 6 ms → 7 ms is +17% and means nothing |
 | `-MinExcessFailures` | 2 | An error-rate change must also amount to at least this many failed requests above what the baseline rate predicts — one failure in 150 requests is +0.67pp |
+| `-MinPauseSeconds` | 10 s | Whole-site pauses (`stall_seconds`) totalling this much more than the worst baseline run had are a regression on their own, whatever p95 and the error rate did. A lock-up leaves p95 nearly untouched and p99 is not graded on a run with a pause, so without this a run like build 311217's 17.8.2 (211 s of pauses) would pass |
+| `-ThroughputThreshold` | 10% | Requests/s more than this below the baseline median (and more than the baseline runs' spread) is a regression. The load is closed-loop: a stalled site is simply sent fewer requests |
+| `-ResponseSizeThreshold` | 10% | Mean response size of the successful requests more than this off the baseline median, either way, is a regression: with the fixed FakerSeed a version serves the same pages every run (17.8.2 Standard: Home and Section identical across four builds, Page and Detail within 2%), so a change means the site served something else, such as an error page with a 200 or content the seeder did not create. Build 307879's Umbraco 13 served a 1172-byte homepage instead of 3508 and nothing noticed |
+| `-MaxBaselineErrorRate` | 0.05 | A prior run whose error rate was above this is left out of the baseline |
 | `-MinBaselineRuns` | 3 | Cell needs at least this many prior runs to be gateable |
 | `-BaselineWindow` | 5 | Cap on how many recent prior runs feed the baseline (keeps it sensitive to recent state) |
 
@@ -838,6 +842,28 @@ cleanup              checkResourceGroupForCleanup → manualValidation (configur
                      Always runs.
 ```
 
+### Reading a stall dump
+
+The `Heartbeat` scenario takes one memory dump of the site the first time a request has been inside it for 30 s or more while 20 or more are in flight (above the 6-20 s pauses this scenario was built to study; the 17.8.2 lock-ups held requests for 50-200 s) (`LoadTest:DumpOnStall` in the scenario's `appsettings.json`; the "Stall dump" section of `LoadTestHeartbeat.cs`). The site's log gets a `LoadTestHeartbeat stall dump: starting ...` line and, once written, a `... finished outcome=ok ...` line. The load-test job copies the dump into the case's build artifact under `dumps/` and warns that it did. It is **not** copied to history storage: a dump holds the site's memory, connection strings included, so it expires with the build.
+
+Read it on Windows with [`dotnet-dump`](https://learn.microsoft.com/dotnet/core/diagnostics/dotnet-dump) (`dotnet tool install -g dotnet-dump`):
+
+```
+dotnet-dump analyze stall-<time>-<pid>.dmp -c "dumpasync --stats" -c "clrstack -all" -c exit
+```
+
+`dumpasync --stats` counts the async operations that are waiting, by type; the largest group is usually what the stuck requests wait on. The App Service worker is 32-bit, and an x86 dump may need the x86 build of the tool; that has not been tried yet. Taking a dump freezes the site while it is written: 167 s for a 557 MB dump in the local test, longer on App Services network file share if anything. It only happens in a run that is already stalled, and its pause then includes that time.
+
+Verified on a local 17.8.2 site during the lock-up described below: the dump was taken by itself and dumpasync --stats showed the 20 stuck requests waiting in HybridCacheExtensions.TryGetValueAsync. Not yet tried on App Service, where the sandbox may refuse it; the log line then says why.
+
+### The 17.8.2 lock-up and the seeded site's domains (07-12-2026)
+
+Builds 311217 and 311237 (ramp to 300 users, Standard) locked Umbraco 17.8.2 up for 50-200 s at a time while the 17.10 nightly ran clean. Reproduced locally (17.8.2, the same seeder and load, 2 cores) and read from a dump: on every request 17.8.2 checks each domain on the site against the content cache, synchronously (`PublishedRouter.FindDomain`). The seeder gives the three unpublished root sections (Test_Section_2-4) domains, 33 of the 44, and unpublished content is never in the fast cache, so each check queues on a per-key lock in the HybridCache lookup while holding a thread-pool thread, until no thread is free. With those domains removed the same run had no failures; Umbraco PR #24710 (in 17.10, and on `main` for 19.1) answers the check from the in-memory publish status. `19.0.0-rc2` has the old code and starved for 2-4 s three times in the same local test.
+
+What this means for results:
+- **The seeded site carries "abandoned" domains** (domains on unpublished content). That is realistic and it is what exposed the bug, but it is a property of the seeder's data, not of the scenario, and nothing records it yet.
+- **17.x before 17.10 and 19.0 paid this cost on every page request.** Comparisons with 17.10 measure the bug as well as the version.
+
 ## Data Seeder Presets
 
 | Preset | Documents | Media | Members | Approx. Time |
@@ -899,6 +925,8 @@ Every per-case NDJSON row carries the metrics below (one row per Locust task, pl
 
 **Client-side (from Locust / `engine1_results.csv` → NDJSON):**
 - `request_count`, `failure_count`, `error_rate` — failure rate is the first thing to check; a fast-but-erroring run is not a successful run.
+- `region` — the Azure region of the site, from its App Service plan. Runs in different regions never share a median or a baseline (the load engines always run in the history Load Testing resource's region). Rows from before the field read as West Europe: every build of the pipeline still listed in Azure DevOps on 07-12-2026 ran there.
+- `umbraco_build`, `seeder_build`, `sdk_version` — what was actually deployed, from the published DLLs (`17.8.2+6085291`: version and commit) and the SDK that built the site. `umbraco_version` is what was asked for; the load-test job warns when the two disagree. Empty on rows published before these fields existed.
 - `seeded_content_total`, `seeded_root_sections`, `seeded_media_images`, `seeded_media_files` — what the seeder actually created, read from `/umbraco/api/seederstatus/inventory` during warm-up. Each Umbraco major uses its own seeder build (`scripts/seeder-versions.json`), so these are what confirm two versions were tested against the same content. Null when warm-up was skipped (the probe would warm a cold-start run) or the inventory call failed, and on rows published before the columns existed.
 - `avg_ms`, `p50_ms`, `p90_ms`, `p95_ms`, `p99_ms`, `min_ms`, `max_ms` — `p95` and `p99` are the tier-discriminating metrics. `max` is single-sample noise.
 - `requests_per_sec` — throughput per task and aggregate. Denominator is the **observed sample window** (`max(timeStamp) - min(timeStamp)` across the kept rows), not the configured test duration: the two diverge whenever ALT autoStops early or the run fast-fails, and using the configured value understated throughput by exactly the fraction of the window that never ran — worst on the saturated runs where throughput is the number you care about. Falls back to the configured duration when the CSV has no usable timestamps. **`requests_per_sec` on rows published before this change is not comparable for truncated runs**; full-length runs are unaffected (observed span ≈ configured duration).
