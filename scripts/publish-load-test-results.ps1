@@ -667,7 +667,10 @@ if ($engineFiles.Count -gt 0) {
     $settleSec = Get-SettleInSeconds -LoadProfile $LoadProfile -Frontend (-not $JmeterTestName) -ColdStart ($SkipWarmup -ieq 'true')
     $excludeSec = [int][math]::Max($effectiveRampSec, $settleSec)
 
-    $rampCutoffMs = 0
+    # [long]: it is compared with epoch milliseconds below, and a bare 0 is an
+    # Int32 - [math]::Max(0, <epoch ms>) then binds to the Int32 overload and
+    # throws on the timestamp (every ramp run, which excludes nothing).
+    [long]$rampCutoffMs = 0
     if ($LoadProfile -ne 'ramp') {
         $discoveryMinTs = [long]::MaxValue
         foreach ($file in $engineFiles) {
@@ -798,7 +801,7 @@ if ($engineFiles.Count -gt 0) {
     # point falls in the window.
     $haveRequests = ($spanMinTs -ne [long]::MaxValue -and $spanMaxTs -ge $spanMinTs)
     if ($haveRequests) {
-        $measuredFrom = [DateTimeOffset]::FromUnixTimeMilliseconds([math]::Max($rampCutoffMs, $spanMinTs)).UtcDateTime
+        $measuredFrom = [DateTimeOffset]::FromUnixTimeMilliseconds([math]::Max([long]$rampCutoffMs, [long]$spanMinTs)).UtcDateTime
         $measuredFrom = $measuredFrom.AddTicks(-($measuredFrom.Ticks % [TimeSpan]::TicksPerMinute)).AddMinutes(1)
         $measuredTo = [DateTimeOffset]::FromUnixTimeMilliseconds($spanMaxTs).UtcDateTime
         $measuredTo = $measuredTo.AddTicks(-($measuredTo.Ticks % [TimeSpan]::TicksPerMinute))
