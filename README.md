@@ -27,14 +27,16 @@ Cases on the same tier in one run share an App Service Plan; cases on different 
 ## Prerequisites
 
 - Azure subscription with appropriate permissions. The pipeline service principal needs:
-  - Standard create/manage rights on the ephemeral and history resource groups (Contributor is enough for resources).
+  - Standard create/manage rights on the ephemeral and history resource groups (Contributor is enough for resources). Both groups are created by the run itself, so in practice this is granted on the subscription.
   - **`Microsoft.Storage/storageAccounts/listKeys/action`** on the history storage account — Storage Account Contributor (or any role that includes `listKeys/action`) is enough. Downstream scripts (`publish-load-test-results.ps1`, `_history-helpers.ps1`) fetch the account key at runtime and authenticate with `--account-key`. RBAC + `--auth-mode login` would be a stricter alternative but requires `Microsoft.Authorization/roleAssignments/write` for the SP, which is a heavier permissions ask.
   - **`Microsoft.Authorization/roleAssignments/write`** on the history resource group (or specifically on the Data Collection Rule once it exists) — `ensure-monitoring-infra.ps1` grants the same SP "Monitoring Metrics Publisher" on the DCR so it can POST to the Logs Ingestion API. User Access Administrator on the history RG is sufficient.
   - **Directory read** in Microsoft Entra ID — the pipeline calls `az ad sp show` to resolve its own object ID for the role grant above. Default tenants allow this for any authenticated principal; locked-down tenants may need an explicit `Directory Readers` role assignment on the SP.
 - Azure DevOps organization with:
   - Service connection to Azure (`terraform-umbraco-load-testing-az-connection`)
   - Variable group `umbraco-loadtest-history` with at minimum: `historyResourceGroup`, `historyLocation`, `historyLoadTestName`, `historyStorageAccount` (override the placeholder `loadtestchangeme` with a globally-unique 3-24 lowercase alphanumeric value), `historyContainer`.
-- Terraform >= 1.13.3 (pinned at 1.13.3 in CI; pipelines install via TerraformInstaller@0)
+  - These Marketplace extensions installed in the organization, for the tasks the pipelines use: a Terraform extension providing `TerraformInstaller@1` and `TerraformTaskV4@4`, and Azure Load Testing (`AzureLoadTest@1`). The SBOM pipeline additionally uses `upload-bom-dtrack@1`.
+  - A paid Microsoft-hosted parallel job (or a self-hosted agent). Provisioning and each load-test case are jobs with `timeoutInMinutes: 360`; the free grant stops a job long before that.
+- Terraform 1.13.3 in CI (the pipelines install it via `TerraformInstaller@1`; `Terraform/main.tf` itself accepts >= 1.3.9)
 - PowerShell Core (pwsh) 7.3+ — earlier versions silently swallow native command failures (`dotnet build` errors etc.) because `$ErrorActionPreference = "Stop"` doesn't apply to native exit codes; 7.3 introduced `$PSNativeCommandUseErrorActionPreference` which the install script sets.
 
 ## First-time setup
@@ -43,7 +45,7 @@ A new team forking this project should:
 
 1. **Pick a globally-unique storage account name** (3-24 lowercase alphanumeric chars). This will host the long-lived run history. Override `historyStorageAccount` in the variable group with this value — the placeholder `loadtestchangeme` is rejected by `ensure-history-infra.ps1`.
 2. **Create the AzDO variable group** `umbraco-loadtest-history` with the five history variables above.
-3. **Configure the service principal** with the permissions listed in Prerequisites — Contributor on the subscription (or scoped narrower) is sufficient.
+3. **Configure the service principal** with the permissions listed in Prerequisites. Contributor on the subscription covers the resources but **not** the role assignment: without `Microsoft.Authorization/roleAssignments/write` the first run fails in `ensureMonitoringInfra` and prints the one command an Owner has to run once (granting the principal "Monitoring Metrics Publisher" on the Data Collection Rule). After that one-time grant, Contributor is enough.
 4. **Queue the pipeline once.** The first run creates the long-lived history infra (RG, ALT resource, storage account, container) **and the monitoring infra** (Log Analytics workspace, custom table, DCR, Workbook) alongside the per-case provisioning. The Workbook URL is printed in the `ensureMonitoringInfra` stage log — pin it to your Azure portal dashboard.
 5. **(Local-dev users)** `az login` and verify you can list keys for the history storage account — `show-trends.ps1` / `check-regression.ps1` / `compare-runs.ps1` (history mode) run locally need the same `listKeys/action` the pipeline SP uses:
    ```bash
@@ -180,7 +182,7 @@ At least one tier must be selected — the validator fails the run if all are un
 
 The profile only encodes load intensity — the same profile can drive any combination of tiers. Tuning a profile is a single-place edit to the `switch` in `scripts/resolve-run-config.ps1`.
 
-**.NET runtime is derived, not selected.** The prep step maps the Umbraco major version → required .NET runtime; the pipeline installs the matching SDK and Terraform sets the App Service runtime accordingly. Extend the map in `scripts/resolve-run-config.ps1` (and the seeder-version map in the install script) when a new Umbraco major ships.
+**.NET runtime is derived, not selected.** The prep step maps the Umbraco major version → required .NET runtime; the pipeline installs the matching SDK and Terraform sets the App Service runtime accordingly. Extend the map in `scripts/resolve-run-config.ps1` (and the seeder build per major in `scripts/seeder-versions.json`) when a new Umbraco major ships.
 
 #### Umbraco-major → .NET-runtime map
 
@@ -218,7 +220,7 @@ The profile only encodes load intensity — the same profile can drive any combi
 
 **Fail on regression.** `failOnRegression` (default `false`) arms the regression gate for this run. Off = report-only: the stage still produces the full report and the Log Analytics status rows, it just never fails the pipeline. See [Regression gating](#regression-gating) for when to turn it on.
 
-The validator (`scripts/prepare-test-cases.ps1`) catches typos, missing scenario folders, and duplicate `(umbraco, tier, scenario)` triples *before* any Azure resource is provisioned. It also enforces sensible ranges on the load profile values the profile resolver hands it (`userAmount` 1–1000, `spawnRate` 1–100, `testDuration` 30–7200 seconds), and charset-validates the free-text Umbraco version (letters, digits, dots, hyphens; max 30 chars) — that string becomes part of Azure resource names and is passed to the deploy script, so anything else is rejected at minute 0 rather than surfacing as a generic Azure 400 mid-apply.
+The validator (`scripts/prepare-test-cases.ps1`) catches typos, missing scenario folders, and duplicate `(umbraco, tier, scenario)` triples *before* any Azure resource is provisioned. It also enforces sensible ranges on the load profile values the profile resolver hands it (`userAmount` 1–1000, `spawnRate` 1–100, `testDuration` 30–7200 seconds), and charset-validates the free-text Umbraco version (letters, digits, dots, hyphens; max 100 chars) — that string becomes part of Azure resource names and is passed to the deploy script, so anything else is rejected at minute 0 rather than surfacing as a generic Azure 400 mid-apply.
 
 ### Several versions in one build
 
@@ -445,7 +447,7 @@ The `workload` queue-time parameter on the load-test pipeline (`azure-pipeline.y
 
 **Frontend (`workload: frontend`, default).** Single Locust test plan (`loadtests/scenarios/{scenario}/locustfile.py`) runs against the App Service. Mix is weighted `@task` methods (Homepage / Section / Category / Page / Detail / Media / submit_contact_form). One ALT testId per scenario (`umbraco-lt-{scenario}`); one TestRun per (version × tier) pipeline run.
 
-**Backoffice (`workload: backoffice`).** For each `.jmx` under `loadtests/scenarios/{scenario}/jmeter/v{major}/`, the pipeline runs a separate ALT test sequentially on the same warm App Service. v18 deployments fall back to `jmeter/v17/` (confirmed live). v19 is mapped the same way but that reuse has **not** been verified against a v19 deployment — v19 is held at validation anyway until the Terraform provider accepts .NET 11 (see the runtime map). When it opens up, watch the warm-up route check on the first backoffice run and copy `jmeter/v17/` to `jmeter/v19/` if routes have drifted. Default shipped backoffice tests:
+**Backoffice (`workload: backoffice`).** For each `.jmx` under `loadtests/scenarios/{scenario}/jmeter/v{major}/`, the pipeline runs a separate ALT test sequentially on the same warm App Service. v18 deployments fall back to `jmeter/v17/` (confirmed live). v19 is mapped the same way but that reuse has **not** been verified against a v19 deployment (v19 itself provisions and runs: frontend builds have). On the first v19 backoffice run, watch the warm-up route check on the first backoffice run and copy `jmeter/v17/` to `jmeter/v19/` if routes have drifted. Default shipped backoffice tests:
 
 | .jmx | Hits | Auth |
 |---|---|---|
@@ -478,7 +480,7 @@ These are documented for the next person — fixes are in scope for follow-up wo
 #### Adding a new backoffice `.jmx` test
 
 1. Drop the `.jmx` under `loadtests/scenarios/{Scenario}/jmeter/v{major}/` (one copy per Umbraco major you want to test against).
-2. Add the file's stem (no extension) to the `jmxNames` default list at the top of `templates/load-test-job.yml`. The order matters — iterations run in this order, and later iterations see state mutations from earlier ones.
+2. Add the file's stem (no extension) to the `backofficePlans` parameter's default list in `azure-pipeline.yml` — that list is what the pipeline passes to the job template as `jmxNames`; the template's own default is never used. The order matters — iterations run in this order, and later iterations see state mutations from earlier ones.
 3. Run `node scripts/parameterize-jmx.js` to rewrite hardcoded `<server>`/`<port>`/`<numberOfThread>`/auth-cred values to `${__P()}` property references. Idempotent — re-runs skip already-parameterized values. If your `.jmx` introduces a new parameter that the harness should override at runtime, add it to the `OVERRIDABLE` set in that script.
 4. Decide which credentials it needs:
    - **No auth** (e.g. a `GET /something-public`): no `.properties` entry needed.
@@ -492,7 +494,7 @@ These are documented for the next person — fixes are in scope for follow-up wo
 
 **Pipeline:** `azure-pipeline-client.yml` (separate from the main `azure-pipeline.yml`). It reuses the same Terraform provisioning and long-lived history/monitoring infrastructure, then runs Playwright directly on the pipeline agent.
 
-**Version support.** `global-setup.ts` builds the content model through `@umbraco-cms/acceptance-test-helpers`, pinned in `client/package.json`. Runs on the same majors as the rest of the pipeline (whatever `scripts/seeder-versions.json` and the runtime map in `scripts/resolve-run-config.ps1` allow — v13, v17, v18 today; v19 is held at validation until the Terraform provider accepts .NET 11, on this pipeline too); there's no separate client-side major gate. v18 runs against the v17-pinned helpers (confirmed). Whether those helpers also work on v19 has not been checked. If a content-model build ever fails on a major, that pin is the first thing to check.
+**Version support.** `global-setup.ts` builds the content model through `@umbraco-cms/acceptance-test-helpers`, pinned in `client/package.json`. Runs on the same majors as the rest of the pipeline (whatever `scripts/seeder-versions.json` and the runtime map in `scripts/resolve-run-config.ps1` allow — v13, v17, v18, v19 today); there's no separate client-side major gate, although the client's selectors (`umb-section-sidebar`, `uui-menu-item`, ...) are those of the v14+ backoffice, so treat v13 as unverified for the client pipeline. v18 runs against the v17-pinned helpers (confirmed). Whether those helpers also work on v19 has not been checked. If a content-model build ever fails on a major, that pin is the first thing to check.
 
 **Project location:** `loadtests/scenarios/{scenario}/client/` — e.g. `loadtests/scenarios/Default/client/`.
 
@@ -557,7 +559,7 @@ Set `skipWarmup: true` to skip the warmup. The load test then hits a freshly-sta
 
 ## Debugging failed runs
 
-The pipeline has six stages and most failures isolate cleanly to one of them. Start by looking at which stage failed in the AzDO run summary, then follow the playbook for that stage. Common symptoms by stage:
+The pipeline has seven stages (`validateTestCases`, `ensureHistoryInfra`, `ensureMonitoringInfra`, `provision`, `loadTest`, `regression`, `cleanup`) and most failures isolate cleanly to one of them. Start by looking at which stage failed in the AzDO run summary, then follow the playbook for that stage. Common symptoms by stage:
 
 ### `validateTestCases` failed
 
@@ -597,8 +599,8 @@ The ALT run finished but data quality is questionable.
 
 `scripts/check-regression.ps1` flagged a regression OR reported a baseline-evolution event.
 
-- **"Cell `<sampler>` insufficient baseline (N < 3 runs)"**: not a failure — exits 0. Means this cell needs more runs before the gate has teeth. See "Establishing a baseline".
-- **"Cell `<sampler>` regressed: p95 ratio 1.12 > 1.10"**: candidate p95 exceeded 110% of baseline-median. Check whether it's a real perf regression, infrastructure variance, or a baseline-decay event (after Umbraco major bump or SKU change, the old baseline doesn't apply).
+- **`NOT GRADED - nothing was checked: N cells skipped for insufficient baseline…`**, or cells listed under "Insufficient baseline (need >= 3 prior runs)" in the report: not a failure — exits 0. Those cells need more runs of the same version before they are graded. See "Establishing a baseline".
+- **`N regression(s) detected against baseline.`**, with the cells in the report's "Regressions" table: a candidate p95, p99 or error rate exceeded its threshold over the baseline median. Check whether it's a real perf regression, infrastructure variance, or a baseline-decay event (after Umbraco major bump or SKU change, the old baseline doesn't apply).
 
 ### `cleanup` deleted the RG on Resume / timeout
 
@@ -768,10 +770,18 @@ Defaults:
 | `-P95Threshold` | 10% | Latest p95 > baseline-median p95 × 1.10 → regression |
 | `-P99Threshold` | 15% | Latest p99 > baseline-median p99 × 1.15 (wider band — tail latency is noisier) |
 | `-ErrorAbsoluteThreshold` | 0.5pp | Latest error_rate is more than 0.5 percentage points above baseline median |
+| `-MinLatencyDeltaMs` | 1 ms | A p95 or p99 change must also be more than this, and more than the spread of the baseline runs themselves (the median distance from their median, scaled to read like a standard deviation, so one outlier run does not widen it) — latencies are whole milliseconds, so 6 ms → 7 ms is +17% and means nothing |
+| `-MinExcessFailures` | 2 | An error-rate change must also amount to at least this many failed requests above what the baseline rate predicts — one failure in 150 requests is +0.67pp |
 | `-MinBaselineRuns` | 3 | Cell needs at least this many prior runs to be gateable |
 | `-BaselineWindow` | 5 | Cap on how many recent prior runs feed the baseline (keeps it sensitive to recent state) |
 
-Cells with fewer than `-MinBaselineRuns` prior runs are reported as "insufficient baseline" and **never** trigger a fail — you can't regress against nothing. This means turning the gate on doesn't break the first few runs of a brand-new scenario or tier; the gate activates per-cell as baselines accrue.
+Cells with fewer than `-MinBaselineRuns` prior runs are reported as "insufficient baseline" and **never** trigger a fail — you can't regress against nothing. This means turning the gate on doesn't break the first few runs of a brand-new scenario or tier; the gate activates per-cell as baselines accrue. When no cell at all had a baseline, the console line reads `NOT GRADED`, not `PASS`: nothing was checked.
+
+**Whole-site pauses and p99.** A run that had a whole-site pause (`stall_count` > 0, see [Key metrics](#key-metrics)) is not graded on p99 — its p99 mostly reflects the pause, not the version — and the report says so in the Delta p99 column. Baseline p99 is taken only from the prior runs without a pause; when fewer than `-MinBaselineRuns` of those remain, p99 is not graded for that cell and the report says so.
+
+**Runs that were cut short.** A frontend run whose samples cover under 80% of its measured window (autoStop, an aborted engine) is still published and graded, the report names its cells, and it never becomes a baseline for later runs.
+
+**What the check cannot do yet.** It compares a version only with earlier runs of the *same version string*, so a nightly build (whose tag never repeats) or a new patch release is never graded — compare versions with `compare-runs.ps1 -Versions` instead. And a run's verdict is not stored with its rows, so a regressed run does enter later baselines: after three of them the regression is the baseline.
 
 A candidate published as `parse_status = partial_engines` (some engine result files could not be read) is still graded, on the engines that could; the report names those cells, and such a run never becomes a baseline for later runs. The status row posted to Log Analytics per version and tier says `incomplete` when the run attempted that tier but some of its cells, or all of them, are missing - never `pass`.
 
@@ -791,7 +801,7 @@ The pipeline manages two separate resource groups:
 
 | Resource group | Lifetime | Contents |
 |---|---|---|
-| `${prefix}-rg` (ephemeral) | Created and destroyed per pipeline run | App Service plans (one per used tier), App Services + SQL servers + databases (one per case) |
+| `${prefix}-rg` (ephemeral) | Created and destroyed per pipeline run | App Service plans, SQL servers and elastic pools (one of each per used tier), App Services + databases (one per case) |
 | `umbraco-loadtest-history-rg` (long-lived) | Created once, never deleted by the pipeline | Shared Azure Load Testing resource, storage account for results history, Log Analytics workspace + custom table + DCR/DCE for the Workbook, the Workbook itself |
 
 The long-lived RG is provisioned idempotently at the start of every pipeline run by `scripts/ensure-history-infra.ps1` (storage / ALT) and `scripts/ensure-monitoring-infra.ps1` (Log Analytics / DCR / Workbook role grant) — first run creates, subsequent runs no-op. Override the names via the `historyResourceGroup`, `historyLoadTestName`, `historyStorageAccount`, `historyContainer`, `historyWorkspaceName`, `historyDceName`, `historyDcrName` pipeline variables (or pin them in a variable group) if multiple teams share the subscription. **The storage account name must be globally unique and 3-24 lowercase alphanumeric chars.**
@@ -942,7 +952,7 @@ Pipeline parameters for the candidate:
   ...
 ```
 
-**Step 4 — The pipeline auto-checks.** The `regressionCheck` job at the end of the run compares the candidate's per-sampler stats against the median of the prior 5 runs in that cell and reports every cell that exceeds the thresholds (default p95 +10%, p99 +15%, error_rate +0.5pp). By default it only reports; queue with `failOnRegression: true` to make the pipeline fail on a regression. The full breakdown is in the `regression-report` build artifact.
+**Step 4 — What the pipeline checks by itself, and what it does not.** The `regressionCheck` job at the end of the run compares each cell with the median of the prior 5 runs **of the same version, tier and sampler** and reports every cell that exceeds the thresholds (default p95 +10%, p99 +15%, error_rate +0.5pp). It therefore grades a re-run of a version you already have a baseline for (the `poolDtuOverride` case forms a new baseline of its own). It does **not** compare one version with another: a candidate with a new `umbracoVersion` has no prior runs and is reported as insufficient baseline. Version against version is step 5. By default it only reports; queue with `failOnRegression: true` to make the pipeline fail on a regression. The full breakdown is in the `regression-report` build artifact.
 
 **Step 5 — Spot-check manually.** For deeper investigation (or comparing two specific runs out-of-band), use `compare-runs.ps1` in history mode:
 
@@ -970,7 +980,7 @@ The `regression-report` artifact + the per-sampler table from `compare-runs.ps1`
 
 ## Dashboard
 
-`dashboards/loadtest.workbook.json` is an Azure Workbook that queries `LoadTestSummary_CL` in Log Analytics and offers six views:
+`dashboards/loadtest.workbook.json` is an Azure Workbook that queries `LoadTestSummary_CL` in Log Analytics and offers these views (plus a **Client measurements** tab for the browser pipeline's results):
 
 - **Trends** — chronological per-run chart of the chosen metric (p95 / p99 / avg / error rate / RPS / server CPU peak / DB load peak), one line per `(scenario × version × tier)`; side-by-side latency + resource-pressure charts share a run-indexed x-axis for direct visual correlation of code-bound vs infra-bound symptoms; matrix table below with median ±stddev and a plain-language **Stability** label per cell (*stable / moderate / noisy / few runs*) flagging cells where a small regression threshold would be lost in run-to-run noise. Sampler filter is multi-select.
 - **Tiers** — pick scenario + version, see latest run per tier as a bar chart + a Capacity-verdict table with **Headroom** and a **Bottleneck** column naming the hottest resource and its peak (e.g. `Database load 92%`). Tier rows sort by capacity rank (Starter → Standard → Pro → Enterprise). Answers "what do I get for upgrading the tier — and what saturated first?"
@@ -1068,7 +1078,7 @@ Status of in-progress and not-yet-started work.
 
 ### Planned scenarios
 
-The pipeline currently ships with the `Default` and `DeliveryApi` scenarios. The following are planned baseline coverage; each will live as its own folder under `loadtests/scenarios/` with an `appsettings.json` overlay (and code overlay where needed) plus a scenario-specific `locustfile.py` that imports from `loadtests/_helpers.py`.
+The pipeline currently ships with the `Default`, `DeliveryApi` and `Heartbeat` scenarios. The following are planned baseline coverage; each will live as its own folder under `loadtests/scenarios/` with an `appsettings.json` overlay (and code overlay where needed) plus a scenario-specific `locustfile.py` that imports from `loadtests/_helpers.py`.
 
 **Front-end user journeys**
 - **Homepage and navigation flow** — land on the homepage, navigate menus, browse pages.
@@ -1102,7 +1112,7 @@ These need Azure Monitor diagnostic settings on the App Service or the App Servi
 
 ### Thresholds
 
-`check-regression.ps1` is wired into the pipeline as a post-load-test job (`regressionCheck`). It runs after every load-test run and either passes (no regressions or insufficient baseline) or fails the pipeline (real regression detected). The mechanism is **always on** but starts permissive: each (scenario × version × tier × sampler) cell needs ≥ 3 prior runs before it gates — until then, the cell is reported as "insufficient baseline" and contributes no fails. As baselines accrue per the "Establishing a baseline" protocol, the gate activates per-cell automatically. The post-run `regression-report` build artifact captures the full per-cell breakdown.
+`check-regression.ps1` is wired into the pipeline as a post-load-test job (`regressionCheck`). It runs after every load-test run and reports every cell that exceeds the thresholds. It fails the pipeline only when the `failOnRegression` queue parameter is ticked (default off — see [Regression gating](#regression-gating)); otherwise it is report-only. The mechanism is **always on** but starts permissive: each (scenario × version × tier × sampler) cell needs ≥ 3 prior runs before it gates — until then, the cell is reported as "insufficient baseline" and contributes no fails. As baselines accrue per the "Establishing a baseline" protocol, the gate activates per-cell automatically. The post-run `regression-report` build artifact captures the full per-cell breakdown.
 
 ## Pitfalls
 
@@ -1119,6 +1129,8 @@ The cleanup gate is **Resume = delete, Reject = keep**. Resume is the normal pat
 So when you click Reject, write yourself a reminder. There's no scheduled reaper, no auto-expiry beyond the validation window, and a forgotten rejected-kept RG persists until you (or the next pipeline run, which will fail with "resource group already exists" and surface the orphan) catches it.
 
 **Cleanup only ever touches an RG this run created.** `checkResourceGroupForCleanup` compares the RG's `build_id` tag (set by Terraform from `local.common_tags`) against `$(Build.BuildId)`. If they don't match — a previous run kept its RG and someone re-queued the same prefix — the keep/delete gate is skipped entirely and the delete job refuses, with a warning naming both ids and the manual `az group delete` command. Without that check, a prefix collision would offer a gate for somebody else's environment, and since **Resume deletes**, pressing it out of habit would destroy it. An untagged RG that happens to share the name is likewise left alone: a leaked billing RG is recoverable and visible, a wrongly-deleted environment is neither.
+
+**When the check cannot read the RG, it fails instead of guessing.** Each read (does the RG exist, what is its `build_id` tag) is retried four times over about a minute, and the step itself three more times. If Azure still cannot be read, the step fails with an error that says nothing was deleted and gives the `az group delete` command to run by hand — it used to read a failed call as "not ours", which skips the gate and the delete. The delete step guards its own two reads the same way: a failed read throws and the step is retried, instead of reading as "does not exist".
 
 One residual failure mode: if the `manualValidation` job itself fails for an infrastructure reason (rather than an operator pressing Reject), the delete job treats it as a keep and the RG survives. That's why the job's `timeoutInMinutes` is a fixed 300-minute backstop rather than the parameter value — a job timeout would resolve `Failed` (keep) and defeat the task's `onTimeout: resume` (delete).
 
