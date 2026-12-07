@@ -31,6 +31,9 @@ stages:
             name: checkResourceGroup
             condition: always()
             displayName: Check if resource group exists (and belongs to this run)
+            # The reads are retried in the script; this covers what it cannot,
+            # such as the task's own login failing.
+            retryCountOnTaskFailure: 3
             inputs:
               azureSubscription: '$(serviceConnection)'
               scriptType: 'pscore'
@@ -45,13 +48,32 @@ stages:
               # Anything we can't positively identify as ours is left alone: an
               # untagged or differently-tagged RG is somebody's, and leaking a
               # billing RG is recoverable where deleting the wrong one is not.
+              #
+              # "Could not read" is not "not ours". A failed az call used to
+              # leave isOurs at 'false', which skips the gate and the delete
+              # alike - one transient ARM error and the resource group billed on
+              # with nothing but a line in this log. Each read is retried, and a
+              # read that keeps failing fails the step with the command to run
+              # by hand.
               inlineScript: |
-                $exists = az group exists -n $(azureResourceGroup)
+                function Read-Az([string]$What, [scriptblock]$Call) {
+                    foreach ($wait in 0, 5, 15, 45) {
+                        if ($wait) { Start-Sleep -Seconds $wait }
+                        $global:LASTEXITCODE = 0
+                        $value = & $Call
+                        if ($LASTEXITCODE -eq 0) { return $value }
+                        Write-Host "Could not read $What (az exit $LASTEXITCODE)."
+                    }
+                    Write-Host "##vso[task.logissue type=error]Could not read $What after 4 attempts, so this run cannot tell whether resource group $(azureResourceGroup) is its own. NOTHING WAS DELETED and it may still be billing. Check it, and if it belongs to build $(Build.BuildId) remove it with: az group delete -n $(azureResourceGroup) --yes"
+                    throw "Could not read $What."
+                }
+
+                $exists = Read-Az 'whether the resource group exists' { az group exists -n $(azureResourceGroup) }
                 Write-Host "##vso[task.setvariable variable=doesExist;isOutput=true]$exists"
 
                 $isOurs = 'false'
                 if ($exists -eq 'true') {
-                    $tag = az group show -n $(azureResourceGroup) --query "tags.build_id" -o tsv
+                    $tag = Read-Az "the resource group's build_id tag" { az group show -n $(azureResourceGroup) --query "tags.build_id" -o tsv }
                     if ($tag -eq '$(Build.BuildId)') {
                         $isOurs = 'true'
                         Write-Host "Resource group $(azureResourceGroup) belongs to this run (build_id=$tag)."
@@ -122,8 +144,18 @@ stages:
               azureSubscription: '$(serviceConnection)'
               scriptType: 'pscore'
               scriptLocation: 'inlineScript'
+              # A read that fails must not read as an answer here either ("does
+              # not exist", "not ours"): it throws, and retryCountOnTaskFailure
+              # runs the step again.
               inlineScript: |
-                $exists = az group exists -n $(azureResourceGroup)
+                function Read-Az([string]$What, [scriptblock]$Call) {
+                    $global:LASTEXITCODE = 0
+                    $value = & $Call
+                    if ($LASTEXITCODE -ne 0) { throw "Could not read $What (az exit $LASTEXITCODE); nothing was deleted on this attempt." }
+                    return $value
+                }
+
+                $exists = Read-Az 'whether the resource group exists' { az group exists -n $(azureResourceGroup) }
                 if ($exists -ne 'true') {
                   Write-Host "Resource group $(azureResourceGroup) does not exist, skipping deletion."
                   return
@@ -132,7 +164,7 @@ stages:
                 # the irreversible step, and the condition depends on an output
                 # variable crossing a job boundary; if that ever resolves empty
                 # the condition fails open, and re-reading the tag costs one call.
-                $tag = az group show -n $(azureResourceGroup) --query "tags.build_id" -o tsv
+                $tag = Read-Az "the resource group's build_id tag" { az group show -n $(azureResourceGroup) --query "tags.build_id" -o tsv }
                 if ($tag -ne '$(Build.BuildId)') {
                   $shown = if ([string]::IsNullOrWhiteSpace($tag)) { '<none>' } else { $tag }
                   Write-Host "##vso[task.logissue type=warning]Refusing to delete $(azureResourceGroup): its build_id tag is '$shown', not this run's $(Build.BuildId)."
