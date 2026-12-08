@@ -276,6 +276,12 @@ loadtests/scenarios/
       Program.cs           # code overlay: registers .AddDeliveryApi()
     locustfile.py
     scenario.yaml
+  HeavyPage/               # ships in the repo
+    AdditionalSetup/
+      appsettings.json     # same settings as Heartbeat
+      LoadTestHeavyPage.cs # code overlay: the /loadtest-heavy test page
+    locustfile.py          # Heartbeat traffic + the heavy page at ~5%
+    scenario.yaml          # includeOverlayFrom: Heartbeat
   RedisCache/              # add when needed
     AdditionalSetup/
       appsettings.json     # Redis-specific Umbraco keys
@@ -284,6 +290,8 @@ loadtests/scenarios/
 ```
 
 The shipped scenarios are **`Default`** (traditional customer — rendered pages + media + write path) and **`DeliveryApi`** (headless customer — Content Delivery API + media + write path, no rendered-page traffic). A third, **`Heartbeat`**, is for diagnosing pauses and for comparing what versions cost per request (its once-a-minute cost lines, summed by `scripts/cost-report.ps1`; read its "CPU per request without those minutes" line, which leaves out a minute that compiled 3,000 or more methods: an hourly Umbraco job that uses Entity Framework Core first runs about 61 minutes after the site first started, compiles some 6,500 methods in one go, and lands in some runs' windows and not others depending on the case order), not for response times to quote: it runs the Default traffic against a site that also carries `AdditionalSetup/LoadTestHeartbeat.cs`, a hosted service that beats once a second on its own thread and times a garbage-collection pause, a thread-pool wait, a write to the site's file share, a write to local temp and a SQL round trip. Queue it when the publish step reports whole-site pauses, keep the site alive at the cleanup prompt, and read the `LoadTestHeartbeat` lines in `umbraco/Logs/UmbracoTraceLog.*.json` for the seconds of the pause: the header of the `.cs` file says how to read them. It also writes one line for every request that spent 100 ms or more inside the app (`LoadTestHeartbeat slow request`: path, time in the app, SQL commands and SQL time), and its site has App Service's HTTP log switched on, saved with the run as `http-logs/`: compare both with the load test's own time for the same request to see whether a slow request was slow inside Umbraco or outside it. `LoadTest:MinWorkerThreads` in its `AdditionalSetup/appsettings.json` raises the thread pool's minimum worker threads (0 leaves the .NET default of one per core); it is there to test whether page requests wait for a thread while form submits hold them, and a run with it above 0 is not a normal site. Its results are published under scenario `Heartbeat`, so they never mix with `Default` history in the scripts or on the workbook's Versions tab. Each run's Umbraco log is saved with the run (`umbraco-logs/` in the pipeline artifact and under `raw/` in history storage), so the site does not have to be kept alive to read it. Each scenario ships its own `locustfile.py` next to its `AdditionalSetup/` and declares its tasks explicitly, so the workload that runs for a given scenario is fully visible in that one file. Shared building blocks (inventory probe, Delivery API probe, `pick_url` helper) live in `loadtests/_helpers.py` and are imported by each scenario's locustfile.
+
+A fourth, **`HeavyPage`**, is for comparing what versions cost on a page that makes Umbraco work hard, the way many real templates do: the Heartbeat scenario's traffic plus `/loadtest-heavy` at about 5% of requests (weight 6 of 119). That page (`AdditionalSetup/LoadTestHeavyPage.cs`) builds a two-level navigation menu from the published roots, then lists 100 published items depth-first from the first root, each with its breadcrumb, its URL and every property value read through Umbraco's value converters. Nothing in it is slow on purpose: its time goes into Umbraco's published-content cache, tree navigation, URL provider and value converters, so a change in those between versions shows on it, where a page slowed down by its own code would mostly measure that code. The work is fixed (same walk, same caps, same seeded content), and the page ends with `nodes=… urls=… values=…`, which should match between versions. It uses only calls that exist from Umbraco 13 to 19 (the template extensions `Children()` and `Ancestors()`, `IPublishedUrlProvider.GetUrl`, `IPublishedProperty.GetValue`) and skips unpublished roots, whose lookup by id is the path that locked 17.8.2 up. Its site also runs the Heartbeat's code (`includeOverlayFrom: Heartbeat` in its `scenario.yaml`), so `scripts/cost-report.ps1` shows the page as its own kind of request, `Heavy` (or `HeavyLoaded` when it ran SQL); the other kinds keep the Heartbeat scenario's weights. Read the `Heavy` line and the per-kind lines, not the whole-process CPU and memory per request: those include the heavy page and are not comparable with a Heartbeat run's. Results are published under scenario `HeavyPage`.
 
 ### Naming convention
 
@@ -385,6 +393,7 @@ Convention notes:
 - For Umbraco 14+ backoffice extensions, drop your built JS/TS into `AdditionalSetup/wwwroot/App_Plugins/{Name}/`.
 - Scenarios with broken C# will fail `dotnet build` — the install script propagates the failure to the pipeline run.
 - An empty `AdditionalSetup/` (or one containing only `appsettings.json`, like `Default`) just skips the overlay step.
+- A scenario that adds to another scenario's site can name it in its `scenario.yaml` as `includeOverlayFrom: <Scenario>` (one name). The install script then copies that scenario's code files first and this scenario's own after them, so on the same path its own file wins. The other scenario's `appsettings.json` is not used: give this scenario its own. The validator checks the named folder exists, and Terraform hashes both scenarios' files, so an edit to either redeploys the site. `HeavyPage` uses this to carry the Heartbeat's code without a copy.
 
 ### `scenario.yaml` schema
 
@@ -396,9 +405,10 @@ loadProfile:                                                                    
   users:     200    # overrides the profile's user count    when present
   spawnRate:  20    # overrides the profile's spawn rate    when present
   duration:  600    # overrides the profile's duration (s)  when present
+includeOverlayFrom: Heartbeat   # optional: also apply that scenario's code overlay, first (see Code overlays)
 ```
 
-All fields optional. The validator reads only `loadProfile.*`; `description` is a folder-level docs note and isn't consumed anywhere. A missing `scenario.yaml` (or an empty `loadProfile` block) means the case uses the queue-time pipeline-level defaults. Override resolution happens once in the validator — every downstream consumer (Terraform, Azure Load Testing, NDJSON publisher) sees the resolved values, not the override logic.
+All fields optional. The validator reads `loadProfile.*` and `includeOverlayFrom`; `description` is a folder-level docs note and isn't consumed anywhere. A missing `scenario.yaml` (or an empty `loadProfile` block) means the case uses the queue-time pipeline-level defaults. Override resolution happens once in the validator — every downstream consumer (Terraform, Azure Load Testing, NDJSON publisher) sees the resolved values, not the override logic.
 
 ### Adding a new scenario
 
@@ -1108,7 +1118,7 @@ Status of in-progress and not-yet-started work.
 
 ### Planned scenarios
 
-The pipeline currently ships with the `Default`, `DeliveryApi` and `Heartbeat` scenarios. The following are planned baseline coverage; each will live as its own folder under `loadtests/scenarios/` with an `appsettings.json` overlay (and code overlay where needed) plus a scenario-specific `locustfile.py` that imports from `loadtests/_helpers.py`.
+The pipeline currently ships with the `Default`, `DeliveryApi`, `Heartbeat` and `HeavyPage` scenarios. The following are planned baseline coverage; each will live as its own folder under `loadtests/scenarios/` with an `appsettings.json` overlay (and code overlay where needed) plus a scenario-specific `locustfile.py` that imports from `loadtests/_helpers.py`.
 
 **Front-end user journeys**
 - **Homepage and navigation flow** — land on the homepage, navigate menus, browse pages.

@@ -30,9 +30,18 @@ locals {
   # when the directory doesn't exist, producing a stable empty-set hash.
   scenario_overlay_dir   = "${path.root}/../loadtests/scenarios/${var.scenario}/AdditionalSetup"
   scenario_overlay_files = try(sort(tolist(fileset(local.scenario_overlay_dir, "**"))), [])
-  scenario_overlay_hash = sha256(join("|", [
-    for f in local.scenario_overlay_files : "${f}=${filesha256("${local.scenario_overlay_dir}/${f}")}"
-  ]))
+  # A scenario.yaml line "includeOverlayFrom: <Scenario>" makes the install
+  # script apply that scenario's code overlay too, so its files are hashed as
+  # well. Same pattern as the install script; "" when there is no such line.
+  scenario_yaml_path       = "${path.root}/../loadtests/scenarios/${var.scenario}/scenario.yaml"
+  included_overlay_matches = fileexists(local.scenario_yaml_path) ? regexall("(?m)^includeOverlayFrom\\s*:\\s*([A-Za-z0-9][-A-Za-z0-9]*)\\s*(?:#.*)?\\r?$", file(local.scenario_yaml_path)) : []
+  included_overlay         = length(local.included_overlay_matches) > 0 ? local.included_overlay_matches[0][0] : ""
+  included_overlay_dir     = "${path.root}/../loadtests/scenarios/${local.included_overlay}/AdditionalSetup"
+  included_overlay_files   = local.included_overlay == "" ? [] : try(sort(tolist(fileset(local.included_overlay_dir, "**"))), [])
+  scenario_overlay_hash = sha256(join("|", concat(
+    [for f in local.included_overlay_files : "${local.included_overlay}:${f}=${filesha256("${local.included_overlay_dir}/${f}")}"],
+    [for f in local.scenario_overlay_files : "${f}=${filesha256("${local.scenario_overlay_dir}/${f}")}"],
+  )))
 }
 
 # Database - joins the per-tier Elastic Pool. The Cloud model is one shared

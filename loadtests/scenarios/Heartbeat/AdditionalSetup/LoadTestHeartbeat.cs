@@ -44,10 +44,11 @@
 //   where its response time does.
 //     "LoadTestHeartbeat cost: class=... n=... ms=... sql_n=... sql_ms=...
 //      commit_ms=..." - one line per kind of request (Home, Section, Category,
-//      Page, Detail, Media, FormPost, SeederApi, Other) with what all requests
-//      of that kind used in the minute: divide by n for the cost of one. A
-//      page or media request that ran any SQL is counted under its kind plus
-//      "Loaded" (PageLoaded, DetailLoaded, ...): its content was not in
+//      Page, Detail, Media, FormPost, SeederApi, Other, and Heavy for the
+//      HeavyPage scenario's /loadtest-heavy) with what all requests of that
+//      kind used in the minute: divide by n for the cost of one. A page,
+//      media or heavy-page request that ran any SQL is counted under its kind
+//      plus "Loaded" (PageLoaded, DetailLoaded, ...): its content was not in
 //      memory and had to be loaded from the database first.
 //     "LoadTestHeartbeat cost total: requests=... cpu_ms=... alloc_mb=...
 //      gen0=... gen1=... gen2=... exceptions=... jit_n=... jit_total=...
@@ -314,7 +315,7 @@ public static class LoadTestRequestTracker
             // The two cost very different amounts, so they are counted apart.
             long sqlCommands = Interlocked.Read(ref stats.SqlCommands);
             string kind = Classify(context.Request.Method, context.Request.Path.Value);
-            if (sqlCommands > 0 && kind is "Home" or "Section" or "Category" or "Page" or "Detail" or "Media")
+            if (sqlCommands > 0 && kind is "Home" or "Section" or "Category" or "Page" or "Detail" or "Media" or "Heavy")
             {
                 kind += "Loaded";
             }
@@ -364,6 +365,13 @@ public static class LoadTestRequestTracker
         if (string.IsNullOrEmpty(path) || path == "/")
         {
             return "Home";
+        }
+
+        // The HeavyPage scenario's test page (LoadTestHeavyPage.cs). One path
+        // segment, so without this it would count as a Section.
+        if (path.Equals("/loadtest-heavy", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Heavy";
         }
 
         if (path.StartsWith("/umbraco/api/contactform", StringComparison.OrdinalIgnoreCase))

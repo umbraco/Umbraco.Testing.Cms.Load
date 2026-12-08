@@ -81,13 +81,16 @@ function ConvertTo-FlatAppSettings {
     return $result
 }
 
-# Read loadProfile.{users,spawnRate,duration} from scenario.yaml. Small regex parser
-# avoids a powershell-yaml dependency.
+# Read loadProfile.{users,spawnRate,duration} and includeOverlayFrom from
+# scenario.yaml. Small regex parser avoids a powershell-yaml dependency.
+# includeOverlayFrom names one other scenario whose code overlay the install
+# script applies before this scenario's own (install-umbraco-cms-on-
+# appservice.ps1 and Terraform's overlay hash match the same line).
 function Read-ScenarioYaml {
     [CmdletBinding()]
     param ([Parameter(Mandatory)] [string] $Path)
 
-    $result = @{ loadProfile = @{ users = $null; spawnRate = $null; duration = $null } }
+    $result = @{ loadProfile = @{ users = $null; spawnRate = $null; duration = $null }; includeOverlayFrom = $null }
 
     $lines = Get-Content -LiteralPath $Path | ForEach-Object {
         ($_ -replace '\s+#.*$', '') -replace '^#.*$', ''
@@ -99,6 +102,12 @@ function Read-ScenarioYaml {
         if ($line -match '^\S')                     { $inLoadProfile = $false }
         if ($inLoadProfile -and $line -match '^\s+(users|spawnRate|duration)\s*:\s*(\d+)\s*$') {
             $result.loadProfile[$Matches[1]] = [int]$Matches[2]
+        }
+        if ($line -match '^includeOverlayFrom\s*:\s*(\S*)\s*$') {
+            if ($Matches[1] -notmatch '^[A-Za-z0-9][-A-Za-z0-9]*$') {
+                throw "includeOverlayFrom '$($Matches[1])' is not a scenario name (alphanumeric + hyphens)"
+            }
+            if ($null -eq $result.includeOverlayFrom) { $result.includeOverlayFrom = $Matches[1] }
         }
     }
 
@@ -289,6 +298,19 @@ foreach ($case in $cases) {
         if ($null -ne $meta.loadProfile.users)     { $effUsers    = [int]$meta.loadProfile.users }
         if ($null -ne $meta.loadProfile.spawnRate) { $effSpawn    = [int]$meta.loadProfile.spawnRate }
         if ($null -ne $meta.loadProfile.duration)  { $effDuration = [int]$meta.loadProfile.duration }
+
+        # The install script applies the named scenario's code overlay first
+        # and throws when it has no AdditionalSetup folder; catch that here,
+        # at queue time, instead of 15 minutes into provisioning.
+        $included = $meta.includeOverlayFrom
+        if ($included) {
+            if ($scenarioFolders -cnotcontains $included) {
+                Fail "case ${caseIndex}: scenario '$($case.scenario)' has includeOverlayFrom '$included', but loadtests/scenarios/$included does not exist (case-strict)."
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path (Join-Path $scenariosRoot $included) 'AdditionalSetup'))) {
+                Fail "case ${caseIndex}: scenario '$($case.scenario)' has includeOverlayFrom '$included', which has no AdditionalSetup folder."
+            }
+        }
     }
 
     if ($effUsers -lt 1 -or $effUsers -gt 1000) {

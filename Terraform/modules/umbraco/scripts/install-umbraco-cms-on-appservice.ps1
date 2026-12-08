@@ -267,37 +267,61 @@ try {
         }
     }
 
-    # Copy scenario code overlay (everything except appsettings.json) into the project tree.
-    $additionalSetupCandidate = Join-Path $terraformCwd "../loadtests/scenarios/$Scenario/AdditionalSetup"
-    $resolvedAdditional = $null
-    if (Test-Path -LiteralPath $additionalSetupCandidate) {
-        $resolvedAdditional = (Resolve-Path -LiteralPath $additionalSetupCandidate).Path
-    }
-
-    if ($resolvedAdditional) {
-        $overlayFiles = @(Get-ChildItem -Path $resolvedAdditional -Recurse -File |
-            Where-Object { $_.Name -ne 'appsettings.json' })
-
-        if ($overlayFiles.Count -gt 0) {
-            Write-Host ""
-            Write-Host "Applying scenario '$Scenario' code overlay ($($overlayFiles.Count) file(s))..." -ForegroundColor Cyan
-            $projectRoot = (Get-Location).Path
-            foreach ($f in $overlayFiles) {
-                $rel = $f.FullName.Substring($resolvedAdditional.Length).TrimStart([IO.Path]::DirectorySeparatorChar, '/', '\')
-                $dest = Join-Path $projectRoot $rel
-                $destDir = Split-Path -Parent $dest
-                if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
-                    New-Item -ItemType Directory -Path $destDir -Force | Out-Null
-                }
-                Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
-                Write-Host "  + $rel"
+    # A scenario's scenario.yaml can name one other scenario whose code overlay
+    # is applied first ("includeOverlayFrom: Heartbeat"), so a scenario that
+    # adds to another's site does not carry a copy of its files. Code files
+    # only: the other scenario's appsettings.json is not used. The scenario's
+    # own files are copied after, so on the same path its own file wins.
+    # prepare-test-cases.ps1 checks the named scenario has an AdditionalSetup
+    # folder, and Terraform's overlay hash (versions/main.tf) reads the same
+    # line so an edit to either scenario's files redeploys the site.
+    $overlayScenarios = New-Object System.Collections.Generic.List[string]
+    $scenarioYamlPath = Join-Path $terraformCwd "../loadtests/scenarios/$Scenario/scenario.yaml"
+    if (Test-Path -LiteralPath $scenarioYamlPath) {
+        foreach ($yamlLine in (Get-Content -LiteralPath $scenarioYamlPath)) {
+            if ($yamlLine -match '^includeOverlayFrom\s*:\s*([A-Za-z0-9][-A-Za-z0-9]*)\s*(#.*)?$') {
+                $overlayScenarios.Add($Matches[1])
+                break
             }
-        } else {
-            Write-Host "Scenario '$Scenario' has no code-overlay files."
         }
     }
-    else {
-        Write-Host "Scenario '$Scenario' has no AdditionalSetup folder - skipping code overlay."
+    $overlayScenarios.Add($Scenario)
+
+    foreach ($overlayScenario in $overlayScenarios) {
+        # Copy scenario code overlay (everything except appsettings.json) into the project tree.
+        $additionalSetupCandidate = Join-Path $terraformCwd "../loadtests/scenarios/$overlayScenario/AdditionalSetup"
+        $resolvedAdditional = $null
+        if (Test-Path -LiteralPath $additionalSetupCandidate) {
+            $resolvedAdditional = (Resolve-Path -LiteralPath $additionalSetupCandidate).Path
+        } elseif ($overlayScenario -ne $Scenario) {
+            throw "Scenario '$Scenario' includes the code overlay of '$overlayScenario', which has no AdditionalSetup folder."
+        }
+
+        if ($resolvedAdditional) {
+            $overlayFiles = @(Get-ChildItem -Path $resolvedAdditional -Recurse -File |
+                Where-Object { $_.Name -ne 'appsettings.json' })
+
+            if ($overlayFiles.Count -gt 0) {
+                Write-Host ""
+                Write-Host "Applying scenario '$overlayScenario' code overlay ($($overlayFiles.Count) file(s))..." -ForegroundColor Cyan
+                $projectRoot = (Get-Location).Path
+                foreach ($f in $overlayFiles) {
+                    $rel = $f.FullName.Substring($resolvedAdditional.Length).TrimStart([IO.Path]::DirectorySeparatorChar, '/', '\')
+                    $dest = Join-Path $projectRoot $rel
+                    $destDir = Split-Path -Parent $dest
+                    if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+                        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+                    }
+                    Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
+                    Write-Host "  + $rel"
+                }
+            } else {
+                Write-Host "Scenario '$overlayScenario' has no code-overlay files."
+            }
+        }
+        else {
+            Write-Host "Scenario '$overlayScenario' has no AdditionalSetup folder - skipping code overlay."
+        }
     }
 
     Write-Host "Building project..."

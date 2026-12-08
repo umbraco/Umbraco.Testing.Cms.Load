@@ -1,0 +1,5 @@
+description: "Heartbeat scenario plus a template-style heavy page (/loadtest-heavy: navigation menu, a 100-item listing with breadcrumbs, URLs and every property value) at about 5% of requests, for comparing what Umbraco's published-content cache, navigation, URL provider and value converters cost between versions. Read the Heavy line of the cost report."
+# Also apply the Heartbeat scenario's code overlay (LoadTestHeartbeat.cs, for
+# the cost lines), before this scenario's own. Only code files: this
+# scenario's appsettings.json is its own.
+includeOverlayFrom: Heartbeat
