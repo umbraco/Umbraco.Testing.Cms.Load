@@ -104,10 +104,12 @@ function Read-ScenarioYaml {
             $result.loadProfile[$Matches[1]] = [int]$Matches[2]
         }
         if ($line -match '^includeOverlayFrom\s*:\s*(\S*)\s*$') {
-            if ($Matches[1] -notmatch '^[A-Za-z0-9][-A-Za-z0-9]*$') {
-                throw "includeOverlayFrom '$($Matches[1])' is not a scenario name (alphanumeric + hyphens)"
+            # Copy the value first: the -notmatch below replaces $Matches.
+            $name = $Matches[1]
+            if ($name -notmatch '^[A-Za-z0-9][-A-Za-z0-9]*$') {
+                throw "includeOverlayFrom '$name' is not a scenario name (alphanumeric + hyphens)"
             }
-            if ($null -eq $result.includeOverlayFrom) { $result.includeOverlayFrom = $Matches[1] }
+            if ($null -eq $result.includeOverlayFrom) { $result.includeOverlayFrom = $name }
         }
     }
 
