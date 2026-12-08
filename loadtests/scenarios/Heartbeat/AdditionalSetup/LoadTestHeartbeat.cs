@@ -123,10 +123,17 @@
 // process is frozen while the dump is written (167 s for 557 MB on a local test),
 // which only happens in a run that is already stalled. Lines:
 //   "LoadTestHeartbeat stall dump: starting ..." with what triggered it, and
-//   "LoadTestHeartbeat stall dump: finished exit_code=... ms=... mb=... path=..."
-// On App Service the file goes to %HOME%\LogFiles\loadtest-dumps, where the
-// pipeline's "Save Umbraco log" step picks it up into the build artifact
-// (dumps/). It is not copied to history storage: a dump holds the process's
+//   "LoadTestHeartbeat stall dump: finished outcome=... ms=... mb=... path=..."
+// The dump is written to local disk first (the temp folder, loadtest-dumps)
+// and checked: a minidump whose stream directory was never filled in cannot
+// be opened, and is deleted with outcome "incomplete ...". A complete one is
+// then moved to the dump directory. Build 311279 (07-12-2026) wrote its dump
+// straight to %HOME% on App Service, a network share, and got a 116 MB file
+// with an empty directory and hresult 0x80004005; whether the share or the
+// 32-bit worker caused that is not known yet, and the next App Service lock-up
+// with this code tells which. On App Service the dump directory is
+// %HOME%\LogFiles\loadtest-dumps, where the pipeline's "Save Umbraco log"
+// step picks it up into the build artifact (dumps/). It is not copied to history storage: a dump holds the process's
 // memory, connection strings included. Read it on Windows with dotnet-dump:
 //   dotnet-dump analyze <file> -c "dumpasync --stats" -c "clrstack -all"
 // For the thread-pool lock-ups found on 07-12-2026 (Umbraco 17.8.2 and
@@ -1012,8 +1019,8 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
                 }
 
                 long ms = (long)Stopwatch.GetElapsedTime(_dumpStartedAt).TotalMilliseconds;
-                long mb = _dumpPath is not null && File.Exists(_dumpPath) ? new FileInfo(_dumpPath).Length / (1024 * 1024) : -1;
                 string outcome = _dumpOutcome ?? "unknown";
+                long mb = _dumpPath is not null && File.Exists(_dumpPath) ? new FileInfo(_dumpPath).Length / (1024 * 1024) : -1;
                 _logger.Log(
                     outcome == "ok" && mb >= 0 ? LogLevel.Information : LogLevel.Warning,
                     "LoadTestHeartbeat stall dump: finished outcome={Outcome} ms={Ms} mb={Mb} path={Path}",
@@ -1028,22 +1035,120 @@ public sealed class LoadTestHeartbeat : IHostedService, IDisposable
             }
 
             _dumpTaken = true;
-            Directory.CreateDirectory(_dumpDirectory);
-            string path = Path.Combine(_dumpDirectory, $"stall-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Environment.ProcessId}.dmp");
-            _dumpPath = path;
+            string name = $"stall-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Environment.ProcessId}.dmp";
+            string localDirectory = Path.Combine(Path.GetTempPath(), "loadtest-dumps");
+            Directory.CreateDirectory(localDirectory);
+            string localPath = Path.Combine(localDirectory, name);
+            string finalPath = Path.Combine(_dumpDirectory, name);
+            _dumpPath = localPath;
             _logger.LogWarning(
                 "LoadTestHeartbeat stall dump: starting in_flight={InFlight} oldest_ms={OldestMs} pool_pending={PoolPending} path={Path}",
-                inFlight, oldestMs, poolPending, path);
+                inFlight, oldestMs, poolPending, localPath);
             _dumpStartedAt = Stopwatch.GetTimestamp();
             // Its own thread: the request blocks until the dump is written, and
-            // the beats must go on (they log the outcome).
-            _dumpThread = new Thread(() => _dumpOutcome = RequestDump(path)) { IsBackground = true, Name = "loadtest-stall-dump" };
+            // the beats must go on (they log the outcome). The thread sets
+            // _dumpPath before _dumpOutcome; the beat reads both only after the
+            // thread has ended.
+            _dumpThread = new Thread(() => _dumpOutcome = TakeDump(localPath, finalPath)) { IsBackground = true, Name = "loadtest-stall-dump" };
             _dumpThread.Start();
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "LoadTestHeartbeat stall dump: failed");
             _dumpThread = null;
+        }
+    }
+
+    // Writes the dump to localPath, checks it, and moves a complete one to
+    // finalPath (see the header). Sets _dumpPath to where the file ends up, or
+    // null when it was deleted. Returns "ok" or a short reason. Never throws.
+    private string TakeDump(string localPath, string finalPath)
+    {
+        string outcome = RequestDump(localPath);
+        if (outcome == "ok" && !IsCompleteDump(localPath))
+        {
+            outcome = "incomplete (stream directory empty)";
+        }
+
+        if (outcome != "ok")
+        {
+            try
+            {
+                if (File.Exists(localPath))
+                {
+                    long partialMb = new FileInfo(localPath).Length / (1024 * 1024);
+                    File.Delete(localPath);
+                    outcome += $"; partial file of {partialMb} MB deleted";
+                }
+            }
+            catch (Exception ex)
+            {
+                outcome += $"; partial file not deleted: {ex.GetType().Name}";
+            }
+
+            _dumpPath = null;
+            return outcome;
+        }
+
+        try
+        {
+            if (!string.Equals(Path.GetFullPath(localPath), Path.GetFullPath(finalPath), StringComparison.OrdinalIgnoreCase))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(finalPath)!);
+                File.Move(localPath, finalPath, overwrite: true);
+            }
+
+            _dumpPath = finalPath;
+            return "ok";
+        }
+        catch (Exception ex)
+        {
+            // Still readable where it is, just not picked up by the pipeline.
+            _dumpPath = localPath;
+            return $"written but not moved: {ex.GetType().Name}: {ex.Message}";
+        }
+    }
+
+    // True when the file is a minidump whose stream directory lists a system
+    // info stream (type 7). The writer fills the directory in last, so a dump
+    // that failed part-way has the signature but an all-zero directory, and
+    // dotnet-dump refuses it ("did not contain a system info stream").
+    internal static bool IsCompleteDump(string path)
+    {
+        try
+        {
+            using var file = File.OpenRead(path);
+            using var reader = new BinaryReader(file);
+            if (file.Length < 32 || reader.ReadUInt32() != 0x504D444D) // "MDMP"
+            {
+                return false;
+            }
+
+            reader.ReadUInt32(); // version
+            uint streams = reader.ReadUInt32();
+            uint directory = reader.ReadUInt32();
+            if (streams == 0 || streams > 1024 || directory + (long)streams * 12 > file.Length)
+            {
+                return false;
+            }
+
+            file.Position = directory;
+            for (uint i = 0; i < streams; i++)
+            {
+                uint type = reader.ReadUInt32();
+                reader.ReadUInt32(); // size
+                reader.ReadUInt32(); // offset
+                if (type == 7)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
         }
     }
 

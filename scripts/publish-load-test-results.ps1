@@ -129,7 +129,7 @@ $PSNativeCommandUseErrorActionPreference = $true
 #       on a different setup than before, and this is the one value that keeps
 #       earlier runs out of the same medians and baselines.
 #   5 (frontend) / 3 (backoffice) - again a change of setup, not of
-#       computation: back to a 32-bit worker (the App Service default), keeping
+#       computation: back to a 32-bit worker (the azurerm provider's default), keeping
 #       the Azure Web Apps settings that came in with 4 / 2.
 #   6 (frontend only) - latency statistics (percentiles, avg, min, max) are
 #       taken over successful requests only; failures still count in

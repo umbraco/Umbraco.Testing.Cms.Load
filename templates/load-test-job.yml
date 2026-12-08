@@ -704,14 +704,55 @@ steps:
               } catch {
                   $dumpFiles = @()
               }
+              # A dump is readable only when its stream directory lists a system
+              # info stream (type 7); one that failed part-way has an all-zero
+              # directory (build 311279) and is left out of the artifact.
+              function Test-CompleteDump([string]$Path) {
+                  try {
+                      $fs = [IO.File]::OpenRead($Path)
+                      try {
+                          $r = [IO.BinaryReader]::new($fs)
+                          if ($fs.Length -lt 32 -or $r.ReadUInt32() -ne 0x504D444D) { return $false }
+                          [void]$r.ReadUInt32()
+                          $streams = $r.ReadUInt32(); $directory = $r.ReadUInt32()
+                          if ($streams -eq 0 -or $streams -gt 1024 -or ($directory + [long]$streams * 12) -gt $fs.Length) { return $false }
+                          $fs.Position = $directory
+                          for ($i = 0; $i -lt $streams; $i++) {
+                              $type = $r.ReadUInt32(); [void]$r.ReadUInt32(); [void]$r.ReadUInt32()
+                              if ($type -eq 7) { return $true }
+                          }
+                          return $false
+                      } finally { $fs.Dispose() }
+                  } catch { return $false }
+              }
+              $readable = 0
               if ($dumpFiles.Count -gt 0) {
                   $dumpTarget = Join-Path $resultsDir 'dumps'
                   New-Item -ItemType Directory -Path $dumpTarget -Force | Out-Null
                   foreach ($file in $dumpFiles) {
-                      Invoke-WebRequest -Uri ($dumpUrl + $file.name) -Headers $headers -TimeoutSec 1800 -OutFile (Join-Path $dumpTarget $file.name)
-                      Write-Host "Saved stall dump $($file.name) ($($file.size) bytes)"
+                      $dumpPath = Join-Path $dumpTarget $file.name
+                      Invoke-WebRequest -Uri ($dumpUrl + $file.name) -Headers $headers -TimeoutSec 1800 -OutFile $dumpPath
+                      if (Test-CompleteDump $dumpPath) {
+                          $readable++
+                          Write-Host "Saved stall dump $($file.name) ($($file.size) bytes)"
+                      } else {
+                          Remove-Item $dumpPath -Force
+                          Write-Host "Left out stall dump $($file.name) ($($file.size) bytes): not a complete minidump, dotnet-dump cannot open it"
+                      }
                   }
-                  Write-Host "##vso[task.logissue type=warning]The site's requests got stuck and it wrote $($dumpFiles.Count) dump(s): see dumps/ in this case's build artifact, and README 'Reading a stall dump'."
+                  if ($readable -eq 0) { Remove-Item $dumpTarget -Recurse -Force }
+              }
+              # What the site itself said about its dump attempts.
+              $dumpLines = @(Get-ChildItem $target -Filter '*.json' -ErrorAction SilentlyContinue |
+                  Select-String -SimpleMatch 'LoadTestHeartbeat stall dump:' |
+                  ForEach-Object { try { $_.Line | ConvertFrom-Json } catch { } })
+              $started = @($dumpLines | Where-Object { $_.'@mt' -like '*stall dump: starting*' }).Count
+              $outcomes = @($dumpLines | Where-Object { $_.'@mt' -like '*stall dump: finished*' } | ForEach-Object { $_.Outcome })
+              if ($readable -gt 0) {
+                  Write-Host "##vso[task.logissue type=warning]The site's requests got stuck and it wrote $readable readable dump(s): see dumps/ in this case's build artifact, and README 'Reading a stall dump'."
+              } elseif ($started -gt 0) {
+                  $why = if ($outcomes.Count -gt 0) { "outcome: $($outcomes -join '; ')" } else { 'no finished line in the site log (still writing when the log was saved, or the process ended)' }
+                  Write-Host "##vso[task.logissue type=warning]The site's requests got stuck, but its stall dump failed ($why). No dump in the artifact; README 'Reading a stall dump'."
               }
           } catch {
               Write-Host "##vso[task.logissue type=warning]Couldn't save the Umbraco log: $($_.Exception.Message)"
